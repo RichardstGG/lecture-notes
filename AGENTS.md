@@ -15,7 +15,8 @@ Claude Code follows `CLAUDE.md`, the implementing worker (Antigravity or Codex) 
 Work is tracked as GitHub issues. Claude Code plans each issue, including a Scope that lists the paths the worker may write.
 A worker (Antigravity for ordinary issues, Codex for the ones that need it) implements the issue in its own worktree on an `ai/issue-N` branch based on the default branch, and never commits or pushes.
 Claude Code then verifies on the host, commits, pushes, and opens a draft Pull Request. The step-by-step procedure is the `ai-run` skill of the `rw-ai-workflow` Claude Code plugin (https://github.com/RichardstGG/rw-ai-workflow), which is not part of this repository.
-Its auto-merge stays off here (`RW_AUTO_MERGE=false`): the human maintainer merges every Pull Request.
+Its gated auto-merge is on here (`RW_AUTO_MERGE=true`, maintainer decision 2026-12-22): Claude Code merges a Pull Request that matches its issue, only through the plugin's `auto-merge.sh` and only when every gate passes.
+Pull Requests that touch architecture or contract documents, agent instructions, or `.github/` (the `RW_HUMAN_REVIEW` list in the project's `config.sh`), or whose issue is labelled `ai:human-review`, are merged by the human maintainer. So is any Pull Request the script does not merge, including when a permission check blocks it.
 
 Use this principle:
 
@@ -28,15 +29,15 @@ Before opening a Pull Request, Claude Code:
 3. Commits only the files the worker reported changing.
 4. Reports the Pull Request URL, commits, behavior changes, verification results, compatibility impact, and known limitations to the user.
 
-The review lifecycle is: draft Pull Request → Antigravity independent review → fixes applied through a fresh worker run if needed → human maintainer gives final approval or requests changes → human maintainer merges. The review runs in a separate session from the implementation, also when Antigravity implemented the issue.
+The review lifecycle is: draft Pull Request → Antigravity independent review → fixes applied through a fresh worker run if needed → `auto-merge.sh` merges when every gate passes; otherwise the human maintainer gives final approval or requests changes, and merges. The review runs in a separate session from the implementation, also when Antigravity implemented the issue.
 
 The following restrictions are mandatory:
 
 - Never push directly to the default branch.
-- Never approve or merge your own Pull Request.
+- Never approve your own Pull Request, and never merge one except through `auto-merge.sh` as described above. Do not run `gh pr merge` directly or work around a gate or a permission check.
 - Never bypass branch protection or required checks.
 - Never commit secrets, credentials, private local configuration, personal recordings, generated outputs, models, caches, logs, or unrelated machine-specific data.
-- Final Pull Request approval and merge are always performed by the human maintainer.
+- Final approval and merge of every Pull Request that `auto-merge.sh` does not merge are performed by the human maintainer.
 
 If subsequent work depends on the Pull Request being merged, stop after reporting the Pull Request and wait for the user. If the next work is genuinely independent, it may continue on a separate branch based on the default branch; do not create unnecessary stacked Pull Request dependencies.
 

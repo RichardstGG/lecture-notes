@@ -30,7 +30,7 @@ UI 的測試需要 `python3 -m pip install -r ui/backend/requirements-dev.txt`�
 
 ## 開發流程與檔案規則
 
-開發流程（GitHub issue → Antigravity 或 Codex 在 issue 專屬 worktree 實作 → Claude 在本機驗證、commit、開 draft PR → Antigravity 獨立審查 → maintainer review 與合併）見 @AGENTS.md 與 `rw-ai-workflow` plugin 的 `ai-run` skill（`/rw-ai-workflow:ai-run`，不在這個 repo 裡；這裡只保留 `scripts/ai/verify.sh`）；Antigravity 的設定在 `.agents/agents/code-reviewer/agent.md`。
+開發流程（GitHub issue → Antigravity 或 Codex 在 issue 專屬 worktree 實作 → Claude 在本機驗證、commit、開 draft PR → Antigravity 獨立審查 → 條件全過時由 `auto-merge.sh` 合併，改到架構／契約文件等其餘情況由 maintainer review 與合併）見 @AGENTS.md 與 `rw-ai-workflow` plugin 的 `ai-run` skill（`/rw-ai-workflow:ai-run`，不在這個 repo 裡；這裡只保留 `scripts/ai/verify.sh`）；Antigravity 的設定在 `.agents/agents/code-reviewer/agent.md`。
 
 - 建分支時 **base 一律明確指定 `origin/main`**（這個 checkout 可能同時被別的對話使用，不要相信當下的 HEAD；必要時用 `git worktree`）。
 - `config/default.toml`：`core/config.py` 會拿它驗證未知鍵，新增設定鍵一定要加在這裡，並在同一個 PR 補上說明。
