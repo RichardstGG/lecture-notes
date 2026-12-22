@@ -800,7 +800,8 @@ func header(rate: Double, channels: UInt64, bits: UInt64, codec: String) -> Data
 
 // 固定 output 格式，避免裝置切換時把不同的 PCM 寫進同一 Matroska 軌道。
 func pcmKey(_ f: AudioStreamBasicDescription) -> String {
-    return "\(f.mSampleRate)/\(f.mChannelsPerFrame)/\(f.mBitsPerChannel)/\(f.mFormatFlags & kAudioFormatFlagIsFloat != 0)"
+    let representation = f.mFormatFlags & (kAudioFormatFlagIsBigEndian | kAudioFormatFlagIsSignedInteger)
+    return "\(f.mSampleRate)/\(f.mChannelsPerFrame)/\(f.mBitsPerChannel)/\(f.mFormatFlags & kAudioFormatFlagIsFloat != 0)/\(f.mFormatID)/\(representation)"
 }
 func deviceFormat(_ device: AVCaptureDevice) -> String {
     let desc = device.activeFormat.formatDescription
@@ -808,9 +809,11 @@ func deviceFormat(_ device: AVCaptureDevice) -> String {
         return "unavailable/\(CMFormatDescriptionGetMediaSubType(desc))"
     }
     // ASBD 也包含 layout/format flags；不能只比對取樣率。
-    return pcmKey(f.pointee) + "/\(f.pointee.mFormatID)/\(f.pointee.mFormatFlags)"
+    return pcmKey(f.pointee) + "/\(f.pointee.mFormatFlags)"
 }
-func pcmSettings(_ format: AudioStreamBasicDescription?) -> [String: Any] {
+func pcmSettings(_ format: AudioStreamBasicDescription?) -> [String: Any]? {
+    // >2 聲道需要 AVChannelLayoutKey；沒有 layout 時保持原生輸出，格式改變走停止退路。
+    if let f = format, f.mChannelsPerFrame > 2 { return nil }
     var rate = 48000.0
     var channels: UInt32 = 1
     var bits: UInt32 = 16
@@ -832,6 +835,18 @@ func pcmSettings(_ format: AudioStreamBasicDescription?) -> [String: Any] {
         AVLinearPCMIsFloatKey: float, AVLinearPCMIsNonInterleaved: false,
         AVLinearPCMIsBigEndianKey: false]
 }
+func configureOutput(_ output: AVCaptureAudioDataOutput, format: AudioStreamBasicDescription?) -> String? {
+    guard let settings = pcmSettings(format) else { return nil }
+    output.audioSettings = settings
+    var f = AudioStreamBasicDescription()
+    f.mFormatID = kAudioFormatLinearPCM
+    f.mSampleRate = settings[AVSampleRateKey] as! Double
+    f.mChannelsPerFrame = UInt32(settings[AVNumberOfChannelsKey] as! Int)
+    f.mBitsPerChannel = UInt32(settings[AVLinearPCMBitDepthKey] as! Int)
+    f.mFormatFlags = settings[AVLinearPCMIsFloatKey] as! Bool
+        ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger
+    return pcmKey(f)
+}
 
 final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     let writer = DispatchQueue(label: "lec-native-writer")
@@ -846,6 +861,7 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     var callbacks = 0
     var received = false
     var formatKey: String? = nil
+    var requestedFormatKey: String? = nil
     var formatChange: [String: Any]? = nil  // 實際 output 改變：排空停止的退路。
     var deviceFormatKey: String? = nil
     var deviceChanges: [[String: Any]] = []
@@ -853,7 +869,7 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     // 與 receive 同在 callback queue；主迴圈也在此 queue 比對，涵蓋暫無 callback 的切換。
     func observeDeviceFormat(_ key: String) {
         defer { deviceFormatKey = key }
-        guard let old = deviceFormatKey, old != key, !changedFormat() else { return }
+        guard firstPTS != nil, let old = deviceFormatKey, old != key, !changedFormat() else { return }
         let at = max(0, lastEnd - (firstPTS ?? lastEnd))
         deviceChanges.append(["from": old, "to": key, "at_seconds": at,
             "recorded_until_seconds": at, "source": "device", "outcome": "unconfirmed"])
@@ -862,6 +878,13 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     func error() -> String? { lock.lock(); defer { lock.unlock() }; return problem }
     func hasAudio() -> Bool { lock.lock(); defer { lock.unlock() }; return received }
     func changedFormat() -> Bool { lock.lock(); defer { lock.unlock() }; return formatChange != nil }
+    func checkFinalFormat() {
+        if changedFormat() {
+            failure("PCM output format changed during recording; stopped after draining previous format; restart recording")
+        } else if deviceChanges.last?["outcome"] as? String == "unconfirmed" {
+            failure("no usable PCM received after final device format change; recording may be incomplete; restart recording")
+        }
+    }
     func finishWriting() {
         // 格式切換不是 writer 故障：先排空舊格式，再讓 EOF 正常封裝已錄部分。
         // 消費端若塞住仍須能退出，不能把可恢復停止變成無限等待。
@@ -900,6 +923,10 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         let count = CMSampleBufferGetNumSamples(sample)
         guard pts.isFinite, f.mSampleRate > 0, count > 0 else { failure("invalid PCM timestamp"); return }
         let key = pcmKey(f)
+        if formatKey == nil, let requested = requestedFormatKey, requested != key {
+            failure("initial PCM output differs from requested settings: requested \(requested), actual \(key); restart recording")
+            return
+        }
         if let old = formatKey, old != key || f.mFormatID != kAudioFormatLinearPCM
             || f.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
             || (!float && f.mFormatFlags & kAudioFormatFlagIsSignedInteger == 0) {
@@ -944,7 +971,7 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         enqueue(element(0x1F43B675, uint(0xE7, UInt64(tick.rounded())) + element(0xA3, blockPayload)))
         lastEnd = pts + duration; audioSeconds += duration; callbacks += 1
         if error() == nil {
-            for i in deviceChanges.indices where deviceChanges[i]["outcome"] as? String == "unconfirmed" {
+            if let i = deviceChanges.indices.last, deviceChanges[i]["outcome"] as? String == "unconfirmed" {
                 deviceChanges[i]["outcome"] = "converted"
                 deviceChanges[i]["output_format"] = key
                 deviceChanges[i]["at_seconds"] = max(0, pts - firstPTS!)
@@ -978,7 +1005,7 @@ let output = AVCaptureAudioDataOutput()
 let receiver = Receiver()
 receiver.device = device
 receiver.observeDeviceFormat(deviceFormat(device))
-output.audioSettings = pcmSettings(CMAudioFormatDescriptionGetStreamBasicDescription(
+receiver.requestedFormatKey = configureOutput(output, format: CMAudioFormatDescriptionGetStreamBasicDescription(
     device.activeFormat.formatDescription)?.pointee)
 let queue = DispatchQueue(label: "lec-native-callback")
 output.setSampleBufferDelegate(receiver, queue: queue)
@@ -1015,9 +1042,7 @@ for var change in receiver.deviceChanges + (receiver.formatChange.map { [$0] } ?
     let json = try JSONSerialization.data(withJSONObject: change, options: [.sortedKeys])
     FileHandle.standardError.write(Data("native capture format change: ".utf8) + json + Data("\n".utf8))
 }
-if receiver.changedFormat() {
-    receiver.failure("PCM output format changed during recording; stopped after draining previous format; restart recording")
-}
+receiver.checkFinalFormat()
 let report: [String: Any] = ["audio_seconds": receiver.audioSeconds,
     "pts_span_seconds": receiver.lastEnd - (receiver.firstPTS ?? receiver.lastEnd),
     "callbacks": receiver.callbacks, "gap_count": receiver.gaps, "lost_seconds": receiver.lostSeconds,
@@ -1117,7 +1142,10 @@ class MacOSCaptureProcess:
                         self.capture_report = report
                 except (OSError, ValueError, TypeError, OverflowError):
                     pass  # kill／截斷／缺少報告不能掩蓋真實的子行程退出碼
-            if code != 0 and not (self._stop_requested and code in (-signal.SIGINT, -signal.SIGTERM)):
+            if self.capture_format_changes and self.capture_format_changes[-1]["outcome"] == "unconfirmed":
+                self.capture_problem = (f"helper 結束代碼 {code}：最後一次裝置格式切換後未再收到可用 PCM，錄音可能不完整；"
+                                        "保留已錄片段，請確認輸入裝置後重新執行 lec run")
+            elif code != 0 and not (self._stop_requested and code in (-signal.SIGINT, -signal.SIGTERM)):
                 self.capture_problem = f"helper 結束代碼 {code}：{detail[:2048] or '沒有診斷資訊'}"
         if self.diagnostics:
             self.diagnostics.close()

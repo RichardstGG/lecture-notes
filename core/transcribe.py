@@ -868,7 +868,9 @@ class Transcriber:
         if change["outcome"] == "converted":
             msg += f"已轉換並繼續錄音，固定輸出 {change['output_format']}；保留 PTS 缺口，不補靜音。"
         elif change["outcome"] == "unconfirmed":
-            msg += "尚未收到切換後可用的 PCM，無法確認已轉換並繼續；請檢查音檔與原生擷取報告。"
+            msg += ("本次切換尚未收到可用的 PCM，無法確認已轉換並繼續；"
+                    "若為最後一次切換，錄音可能不完整，請確認裝置後重新開錄；"
+                    "已被後續切換取代的中間狀態不代表擷取失敗。")
         else:
             msg += (f"輸出格式仍改變，錄音已停止，最後收到 {change['recorded_until_seconds']:.3f} 秒。"
                     "請確認輸入裝置後重新執行 lec run 開始另一場錄音。")

@@ -281,7 +281,19 @@ class FormatChangeTests(unittest.TestCase):
     def test_converted_capture_continues_and_reports_warning_on_helper_success(self):
         self._run_format_change("converted")
 
-    def _run_format_change(self, outcome):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg 與 ffprobe")
+    def test_final_unconfirmed_capture_is_incomplete_and_preserves_recording(self):
+        self._run_format_change("unconfirmed")
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg 與 ffprobe")
+    def test_final_unconfirmed_capture_cannot_hide_behind_successful_helper_or_stop(self):
+        self._run_format_change("unconfirmed", helper_code=0, stopping=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "需要 ffmpeg 與 ffprobe")
+    def test_superseded_unconfirmed_change_does_not_fail_continued_capture(self):
+        self._run_format_change("converted", superseded=True)
+
+    def _run_format_change(self, outcome, helper_code=None, stopping=False, superseded=False):
         """Mock helper 格式切換＋真 ffmpeg 收尾；不代表 Swift／硬體已驗證。"""
         continued = outcome == "converted"
         duration = 4 if continued else 2
@@ -292,21 +304,30 @@ class FormatChangeTests(unittest.TestCase):
             cfg["audio"]["keep_recording"] = True
             st = Status(root)
             t = T.Transcriber(cfg, root, "http://mock", status=st)
+            t.stopping = stopping
             change = {**self.CHANGE, "outcome": outcome}
             if continued:
                 change["output_format"] = self.CHANGE["from"]
+            changes = [change]
+            if superseded:
+                changes.insert(0, {**self.CHANGE, "from": "earlier", "to": change["from"],
+                                   "outcome": "unconfirmed"})
             native = {"audio_seconds": duration, "pts_span_seconds": duration, "callbacks": duration * 100,
                       "gap_count": 0, "lost_seconds": 0, "wall_seconds": 2.5,
-                      "error": "" if continued else "PCM output format changed during recording"}
+                      "error": ("" if continued or helper_code == 0 else
+                                "no usable PCM received after final device format change" if outcome == "unconfirmed"
+                                else "PCM output format changed during recording")}
             spawned = []
             def start(cmd, *_args):
                 proc = subprocess.Popen(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
                                          "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={duration}",
                                          *cmd[cmd.index("-i") + 2:]], stdout=subprocess.PIPE)
                 helper = mock.Mock()
-                helper.poll.return_value = helper.wait.return_value = 0 if continued else 1
-                diagnostics = io.BytesIO(("native capture format change: " + json.dumps(change)
-                                         + "\nnative capture: " + json.dumps(native) + "\n").encode())
+                helper.poll.return_value = helper.wait.return_value = (
+                    helper_code if helper_code is not None else (0 if continued else 1))
+                diagnostics = io.BytesIO(("".join("native capture format change: " + json.dumps(c) + "\n"
+                                                  for c in changes)
+                                         + "native capture: " + json.dumps(native) + "\n").encode())
                 wrapper = T.P.MacOSCaptureProcess(proc, helper, diagnostics=diagnostics)
                 spawned.append(wrapper)
                 return wrapper
@@ -339,8 +360,8 @@ class FormatChangeTests(unittest.TestCase):
             self.assertEqual(len(decoded.stdout), T.SR * duration * 2)
             events = [json.loads(line) for line in (root / "events.jsonl").read_text(encoding="utf-8").splitlines()]
             warnings = [e for e in events if e["type"] == "capture_format_changed"]
-            self.assertEqual(len(warnings), 1)
-            self.assertEqual(warnings[0]["detail"], {**change, "finalized": True,
+            self.assertEqual(len(warnings), len(changes))
+            self.assertEqual(warnings[-1]["detail"], {**change, "finalized": True,
                                                      "recording_path": str(t.recording_path)})
             self.assertTrue(all(e["schema_version"] == EVENT_SCHEMA_VERSION == 1 for e in events))
             status = json.loads((root / "status.json").read_text(encoding="utf-8"))
@@ -355,9 +376,17 @@ class FormatChangeTests(unittest.TestCase):
             if continued:
                 self.assertTrue(any("已轉換並繼續錄音" in line for line in lines))
                 self.assertFalse(any("錄音已停止" in line or "重新執行 lec run" in line for line in lines))
+            elif outcome == "unconfirmed":
+                self.assertTrue(any("最後一次裝置格式切換後未再收到可用 PCM" in line for line in lines))
+                self.assertTrue(any("但macOS 原生擷取已停止" in line and "可能不完整" in line for line in lines))
+                self.assertTrue(status["errors"])
             else:
                 self.assertTrue(any("重新執行 lec run" in line for line in lines))
                 self.assertTrue(any("但macOS 原生擷取已停止" in line for line in lines))
+            if continued:
+                self.assertFalse(any("✖ macOS 原生擷取失敗" in line for line in lines))
+            else:
+                self.assertFalse(any("✔ 轉錄完成" in line for line in lines))
             self.assertFalse(any("但ffmpeg 結束代碼 0" in line for line in lines))
 
 

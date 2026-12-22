@@ -184,38 +184,52 @@ Parrot 驅動。只有驅動 host 在執行，未觀察到可退出的 Backgroun
 若取不到 ASBD、來源不是 LPCM 或表示法不受 transport 支援，改請求常見的
 **48 kHz、mono、signed int16、interleaved、little endian**。這是 output 的轉換請求，不改裝置
 activeFormat，也不表示裝置本身以此格式擷取。一般單格式路徑保留原本取樣率／聲道／位元表示。
+**超過兩聲道例外**：未提供 `AVChannelLayoutKey` 時不可設定多聲道 audioSettings，因此保持
+原生輸出，不請求固定格式轉換；錄音中輸出格式改變時走下述停止退路。無可用 ASBD 的 fallback
+不變。首個 callback 若不符合已要求的固定 PCM，明確回報 requested／actual 格式並失敗，
+不宣稱已成功轉換；首個 PCM 前的裝置變動只更新基準，不記成錄音中切換。
 
 - 裝置端格式由 callback 與主迴圈（約 10 ms）在同一 serial queue 比對 `device.activeFormat`。
   取樣率、聲道、位元、float/int、format ID 或 flags 改變時記錄一次；相同格式不重複記錄。
-  下一個通過格式檢查且已入 writer 的 callback 若仍是同一輸出格式，就記為 `converted`
+  下一個通過格式檢查且已入 writer 的 callback 若仍是同一輸出格式，只將最近一次切換記為 `converted`
   （已轉換並繼續），繼續寫同一 Matroska 音軌，不重啟 helper、不重設 PTS、不補靜音。
+  A→B→A 或 A→B→C 中，B 未產出 PCM 就被取代時，前一筆維持 `unconfirmed`，不可標為 converted。
   沒有後續可用 callback 時記為 `unconfirmed`，不宣稱已轉換成功。短於輪詢間隔且沒有 callback
   的來回切換可能無法觀察；`activeFormat` 未反映的硬體端變動也無法據此確認。
 - **Apple 不保證一定轉換；目前尚無 Hardware 證據。** 每個實際收到的 CMFormatDescription
   仍受檢查。若輸出仍改變，記為 `stopped`，不把新格式 buffer 寫進舊音軌；停止來源、最多等
   5 秒排空舊 buffer，再透過 EOF 讓 ffmpeg 正常封裝。格式切換後的音訊未錄下來，必須確認
   裝置後重新執行 `lec run`。writer 超量、pipe 故障、排空逾時、強制停止或磁碟故障不保證完整。
+- 結束時最後一次切換仍為 `unconfirmed`，表示切換後沒有收到可用音訊，可能已截斷：排空已錄
+  片段後 helper 退出 1，Python 走既有 native capture 失敗／不完整路徑，終端機明確提示原因與
+  重新開錄，保留已錄音檔及完成已收音訊的轉錄。即使正常 `stop` 或 helper 意外退出 0，也不可
+  當作整場完整。被後續有效 callback 確認的切換取代之中間 `unconfirmed` 不造成失敗。
 - 收尾時 Python 即使看到 helper 成功退出，也在終端機及 `events.jsonl` 回報
   `capture_format_changed`，與 `capture_integrity` 同層。每次觀察到的切換各一筆，`detail.outcome`
   區分 `converted`／`stopped`／`unconfirmed`；裝置切換後第一個 callback 就改變輸出時合併為
   一筆 `stopped`。稍後才改變輸出則另記一次輸出切換。
   `detail` 沿用 `from`、`to`、`at_seconds`、`recorded_until_seconds`、`drained`，另含
   `source`（device/output）、`outcome`；轉換成功附 `output_format`，退路停止附
-  `output_from`／`output_to`。PCM key 為取樣率/聲道/位元/浮點，裝置 key 另附 format ID/flags。
+  `output_from`／`output_to`。PCM key 為取樣率/聲道/位元/浮點/format ID/表示法 flags
+  （big endian 與 signed integer 位元）；裝置 key 另附完整 flags。即使前四項相同，
+  format ID、endian 或 signedness 改變仍可從 output_from／output_to 區分。
   `at_seconds` 為首個後續有效 PCM 的相對 PTS（停止時為首個新輸出 PTS；未確認時為最後舊 PCM
   結束時間），不是精確硬體切換時刻；`recorded_until_seconds` 為該事件確認時已收到的末端 PTS。
   Python 附上 `finalized`、`recording_path`。只有 writer 排空且 ffmpeg 退出 0 才說明已接收的
   音訊完成封裝；`finalized` 不代表整場完整，也不代表音質或逐幀解碼已驗證。
   關閉 `audio.keep_recording` 時沒有音檔，已收到的音訊仍完成轉錄。
 - 不增加 status/run 或轉錄結果欄位；status.json／run.json 維持 schema 2，events 維持 schema 1。
-  `converted` 不造成 helper 失敗；`stopped` 退路仍退出 1，`ffmpeg_returncode` 保留 ffmpeg 實際
+  `converted` 不造成 helper 失敗；`stopped` 或最後一次 `unconfirmed` 仍退出 1，`ffmpeg_returncode` 保留 ffmpeg 實際
   退出碼、`ffmpeg_failed=true`。既有 CLI 退出碼契約、phase、`stop`／`stop_force` 協定不變。
 
-驗證層級：Linux **Mock／Automated test** 模擬成功轉換與退路停止診斷，使用真 ffmpeg 驗證
+驗證層級：Linux **Mock／Automated test** 模擬成功轉換、退路停止、最後一次與中間未確認診斷，使用真 ffmpeg 驗證
 轉錄收尾、Ogg 完整解碼、切換後仍有音訊與樣本數，並驗證失敗收尾不可偽報完整。
 **Swift 未在 Linux 編譯，Hardware test 未做**。Mac 合成測試會 type-check 完整 helper，驗證
-固定 audioSettings 選擇，使用真實 CMSampleBuffer 模擬裝置變更但輸出維持固定格式，以及輸出
-48→16 kHz、1→2 聲道、16→24 bit／不支援 8 bit 時的停止退路。合成的固定輸出有 4 秒 PCM、
+固定 audioSettings 選擇及實際指定給 `AVCaptureAudioDataOutput().audioSettings`、>2 聲道不指定、
+首個 callback 前變更與 requested／actual 不符，使用真實 CMSampleBuffer 模擬裝置變更但輸出
+維持固定格式（含 A→B→A／A→B→C），以及輸出 48→16 kHz、1→2 聲道、16→24 bit／不支援
+8 bit、endian／signedness 改變時的停止退路，並檢查結束時最後一次未確認的失敗判定。
+合成的固定輸出有 4 秒 PCM、
 128 ms PTS 缺口；確認缺口不補靜音、舊 buffer 全數排空、writer 阻塞會在期限內退出。
 合成固定輸出不等於驗證 AVCaptureAudioDataOutput 在實機會執行轉換。
 
@@ -237,7 +251,8 @@ TMPDIR="$PWD/.tmp" python3 -m unittest tests.test_platform_macos_capture tests.t
    相同。若只有改 UI、沒有觀察到裝置格式改變，不能算此情境通過。
 2. **退路停止**：`outcome=stopped`，有實際 `output_from`／`output_to`、明確停止及重新開錄提示，
    已錄音訊可解碼。這只能證明退路，不能算「轉換並繼續」通過。若裝置無法觸發此分支，保留
-   Mac 合成測試證據並註明 Hardware 未觸發退路。`unconfirmed` 不能當成功，應檢查後續音訊是否缺失。
+   Mac 合成測試證據並註明 Hardware 未觸發退路。最後一筆 `unconfirmed` 必須顯示原生擷取失敗、
+   錄音可能不完整及重新開錄提示，已錄部分仍可解碼；中間 `unconfirmed` 後接 `converted` 不應失敗。
 3. 完整解碼存檔並檢查 PTS；播放切換前後音訊，確認語速、音高與節拍間隔一致，沒有變速、
    雜訊或聲道錯位。穩定 440 Hz 音調在切換前後應維持約 440 Hz，節拍仍每秒一次；
    記錄實測頻率／節拍間隔與切換後有效錄音秒數。切換缺口應保留於 PTS，不能補靜音掩蓋。
@@ -254,6 +269,12 @@ ffplay -autoexit '<錄音路徑>'
 native audio_seconds／pts_span_seconds／gap_count／lost_seconds／callbacks、probe 數字、
 完整解碼退出碼、CLI 退出碼、最終 phase、音高／節拍實測與聽感。明確分列 Automated／Mock／
 Hardware；錄音與原始診斷只留本機，不提交。CI 未驗證 Swift 與實機轉換。
+
+本輪新增的 Mac 檢查：重跑上述兩個 unittest 模組（包含擴充的 Swift 合成情境）；實機嘗試
+快速 A→B→A／A→B→C，核對只有最近一筆有後續 PCM 的切換為 converted。另測切換後立即停止
+或拔除來源、沒有後續 PCM 時的最後一筆 unconfirmed：應失敗但保留可解碼片段；若無法在實機
+穩定觸發，明列只有合成／Mock 證據。若有 >2 聲道 USB 裝置，驗證原生啟動不因 audioSettings
+崩潰，輸出格式改變走停止退路；沒有該硬體就標明未測。首個 callback 前切換不得多記 converted。
 
 ### 原生 helper 編譯快取（Issue #87）
 
