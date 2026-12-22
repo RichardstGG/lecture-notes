@@ -49,6 +49,7 @@ END_PUNCT = "。！？!?.…"
 # transcript.md 裡標記「這段沒有逐字稿」的開頭；刻意不用 ## 與 `hh:mm:ss`，
 # 才不會被 summarize.py 的 HEADER_RE／STAMP_RE 當成小標題或時間錨點。
 GAP_MARK = "> ⚠ 轉錄失敗"
+SILENT_MARK = "> ⚠ 判定無人聲"
 ANY_PUNCT = END_PUNCT + "，、；：,;:「」『』（）()"
 
 
@@ -302,6 +303,15 @@ class TranscriptWriter:
                       f"（{max(end - start, 0):.1f} 秒）沒有逐字稿：{reason}\n")
         self.md.flush()
         self.gaps += 1
+
+    def add_silent(self, start, end):
+        """在逐字稿裡標記 VAD 判定幾乎無人聲而略過的時段。srt 不寫，也不計入 gaps。
+
+        標記自成一段，後面空一行，免得下一段被 Markdown 併進這個引用區塊。"""
+        self._end_paragraph()
+        self.md.write(f"\n{SILENT_MARK}，{hms(start)}–{hms(end)}"
+                      f"（{max(end - start, 0):.1f} 秒）未轉錄\n")
+        self.md.flush()
 
     def close(self):
         if self.para_len and self.prev_char not in END_PUNCT:
@@ -563,21 +573,37 @@ class Transcriber:
     # -- 轉錄執行緒
     def _worker(self):
         tail = ""
+        skipped = None
         while True:
             item = self.q.get()
             if item is None:
+                self._flush_silent(skipped)
                 break
             start, pcm, voiced, cut_wall = item
             dur = len(pcm) / 2 / SR
             if voiced < self.min_voiced:
                 log(f"{hms(start)} 略過 {dur:4.1f}s（幾乎無人聲）")
+                end = start + dur
+                skipped = (start, end) if skipped is None else (skipped[0], max(skipped[1], end))
                 continue
+            self._flush_silent(skipped)
+            skipped = None
             t0 = time.time()
             try:
                 tail = self._process(start, pcm, dur, cut_wall, tail)
             except Exception as e:                      # 單段失敗不影響後續
                 self.stats["work"] += time.time() - t0
                 self._record_gap(start, dur, e)
+
+    def _flush_silent(self, span):
+        """把累積的連續無人聲段落寫成一筆 transcript.md 標記；寫入失敗只記 log。"""
+        if not span:
+            return
+        start, end = span
+        try:
+            self.writer.add_silent(start, end)
+        except OSError as e:
+            log(f"  ⚠ 無人聲標記寫入失敗：{e}")
 
     def _record_gap(self, start, dur, err):
         """這段音訊沒有進逐字稿：log、status.error、transcript.md 三邊都留紀錄。"""

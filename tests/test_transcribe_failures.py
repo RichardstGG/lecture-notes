@@ -155,6 +155,43 @@ class GapMarkerTests(unittest.TestCase):
         i = next(n for n, l in enumerate(lines) if l.startswith(T.GAP_MARK))
         self.assertEqual(lines[i + 1].strip(), "")
 
+    def test_silent_marker_format_and_no_gap_or_srt_side_effect(self):
+        self.w.add([(0.0, 2.0, "第一句")])
+        self.w.add_silent(600.0, 612.0)
+        self.w.close()
+        text = self._text()
+        self.assertIn(f"{T.SILENT_MARK}，00:10:00–00:10:12（12.0 秒）未轉錄", text)
+        self.assertNotIn(T.GAP_MARK, text)
+        self.assertNotIn("轉錄失敗", text)
+        self.assertEqual(self.w.gaps, 0)
+        srt = (self.dir / "transcript.srt").read_text(encoding="utf-8")
+        self.assertNotIn(T.SILENT_MARK, srt)
+        self.assertNotIn("未轉錄", srt)
+
+    def test_silent_marker_is_not_parsed_as_a_section_or_a_timestamp(self):
+        self.w.add([(0.0, 2.0, "第一句")])
+        before = self._text()
+        self.w.add_silent(24.0, 48.0)
+        self.w.close()
+        after = self._text()
+
+        self.assertEqual([m.group(1) for m in SUM.HEADER_RE.finditer(after)],
+                         [m.group(1) for m in SUM.HEADER_RE.finditer(before)])
+        self.assertEqual(SUM.STAMP_RE.findall(after), SUM.STAMP_RE.findall(before))
+        self.assertIn(T.SILENT_MARK, after)
+
+    def test_silent_marker_closes_paragraph_and_keeps_blank_line_before_next_content(self):
+        self.w.add([(0.0, 2.0, "沒有句號結尾的一句")])
+        self.w.add_silent(24.0, 48.0)
+        self.w.add([(48.0, 50.0, "後面這句")])
+        self.w.close()
+        text = self._text()
+        self.assertIn("沒有句號結尾的一句。\n", text)
+        lines = text.splitlines()
+        i = next(n for n, l in enumerate(lines) if l.startswith(T.SILENT_MARK))
+        self.assertEqual(lines[i + 1].strip(), "")
+        self.assertTrue(lines[i + 2].startswith("`00:00:48`"))
+
 
 class _FakeStatus:
     def __init__(self):
@@ -255,6 +292,142 @@ class WorkerGapTests(unittest.TestCase):
         proc.assert_not_called()
         self.assertEqual(self.h.gaps, [])
         self.assertEqual(self.status.errors, [])
+
+    def test_single_skipped_chunk_writes_silent_marker_on_eof_without_affecting_gaps_or_srt(self):
+        pcm = b"\x00\x01" * int(T.SR * 12)
+        self.h.q.put((600.0, pcm, 0.0, 0.0))
+        self.h.q.put(None)
+        logs = []
+        with mock.patch.object(_Harness, "_process") as proc, \
+             mock.patch.object(T, "log", side_effect=logs.append):
+            self.h._worker()
+        self.h.writer.close()
+
+        proc.assert_not_called()
+        self.assertEqual(self.h.gaps, [])
+        self.assertEqual(self.h.stats["lost"], 0.0)
+        self.assertEqual(self.status.errors, [])
+        self.assertEqual(self.h.writer.gaps, 0)
+        self.assertTrue(any("00:10:00 略過 12.0s（幾乎無人聲）" in line for line in logs))
+
+        md = (self.dir / "transcript.md").read_text(encoding="utf-8")
+        self.assertIn(f"{T.SILENT_MARK}，00:10:00–00:10:12（12.0 秒）未轉錄", md)
+        self.assertEqual(md.count(T.SILENT_MARK), 1)
+        self.assertEqual((self.dir / "transcript.srt").read_text(encoding="utf-8"), "")
+
+    def test_consecutive_skipped_chunks_merge_into_single_marker_and_preserve_logs(self):
+        pcm12 = b"\x00\x01" * int(T.SR * 12)
+        pcm15 = b"\x00\x01" * int(T.SR * 15)
+        self.h.q.put((60.0, pcm12, 0.01, 0.0))
+        self.h.q.put((72.0, pcm12, 0.02, 0.0))
+        self.h.q.put((84.0, pcm15, 0.0, 0.0))
+        self.h.q.put(None)
+        logs = []
+        with mock.patch.object(_Harness, "_process") as proc, \
+             mock.patch.object(T, "log", side_effect=logs.append):
+            self.h._worker()
+        self.h.writer.close()
+
+        proc.assert_not_called()
+        self.assertEqual(len([l for l in logs if "幾乎無人聲" in l]), 3)
+        md = (self.dir / "transcript.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count(T.SILENT_MARK), 1)
+        self.assertIn(f"{T.SILENT_MARK}，00:01:00–00:01:39（39.0 秒）未轉錄", md)
+        self.assertEqual(self.h.gaps, [])
+        self.assertEqual(self.h.stats["lost"], 0.0)
+        self.assertEqual(self.status.errors, [])
+
+    def test_consecutive_skipped_chunks_flush_before_next_speech_chunk(self):
+        pcm10 = b"\x00\x01" * int(T.SR * 10)
+        self.h.q.put((0.0, pcm10, 1.0, 0.0))
+        self.h.q.put((10.0, pcm10, 0.0, 0.0))
+        self.h.q.put((20.0, pcm10, 0.0, 0.0))
+        self.h.q.put((30.0, pcm10, 1.0, 0.0))
+        self.h.q.put(None)
+
+        def fake_process(start, _pcm, _dur, _wall, _tail):
+            return self.h.writer.add([(start, start + 2.0, f"語音{int(start)}")])
+
+        with mock.patch.object(_Harness, "_process", side_effect=fake_process):
+            self.h._worker()
+        self.h.writer.close()
+
+        md = (self.dir / "transcript.md").read_text(encoding="utf-8")
+        marker = f"{T.SILENT_MARK}，00:00:10–00:00:30（20.0 秒）未轉錄"
+        self.assertIn(marker, md)
+        self.assertLess(md.index("語音0"), md.index(marker))
+        self.assertLess(md.index(marker), md.index("語音30"))
+        srt = (self.dir / "transcript.srt").read_text(encoding="utf-8")
+        self.assertEqual([text for _, _, text in T.parse_srt(srt)], ["語音0", "語音30"])
+
+    def test_consecutive_skipped_chunks_flush_before_next_failed_chunk(self):
+        pcm10 = b"\x00\x01" * int(T.SR * 10)
+        self.h.q.put((0.0, pcm10, 0.0, 0.0))
+        self.h.q.put((10.0, pcm10, 0.0, 0.0))
+        self.h.q.put((20.0, pcm10, 1.0, 0.0))
+        self.h.q.put(None)
+        with mock.patch.object(_Harness, "_process", side_effect=T.TranscribeError("timeout")):
+            self.h._worker()
+        self.h.writer.close()
+
+        md = (self.dir / "transcript.md").read_text(encoding="utf-8")
+        silent_line = f"{T.SILENT_MARK}，00:00:00–00:00:20（20.0 秒）未轉錄"
+        gap_line = f"{T.GAP_MARK}，00:00:20–00:00:30（10.0 秒）沒有逐字稿：timeout"
+        self.assertIn(f"{silent_line}\n\n{gap_line}", md)
+        self.assertEqual(len(self.h.gaps), 1)
+        self.assertEqual(self.h.gaps[0]["start"], 20.0)
+        self.assertEqual(self.h.stats["lost"], 10.0)
+        self.assertEqual(len(self.status.errors), 1)
+
+    def test_silent_marker_write_error_only_logs_and_does_not_interrupt_transcription(self):
+        pcm10 = b"\x00\x01" * int(T.SR * 10)
+        self.h.q.put((0.0, pcm10, 0.0, 0.0))
+        self.h.q.put((10.0, pcm10, 1.0, 0.0))
+        self.h.q.put(None)
+        logs = []
+
+        def fake_process(start, _pcm, _dur, _wall, _tail):
+            return self.h.writer.add([(start, start + 2.0, "後面接續")])
+
+        with mock.patch.object(self.h.writer, "add_silent", side_effect=OSError("disk full")), \
+             mock.patch.object(_Harness, "_process", side_effect=fake_process), \
+             mock.patch.object(T, "log", side_effect=logs.append):
+            self.h._worker()
+        self.h.writer.close()
+
+        self.assertTrue(any("無人聲標記寫入失敗" in line and "disk full" in line for line in logs))
+        self.assertEqual(self.h.gaps, [])
+        self.assertEqual(self.h.stats["lost"], 0.0)
+        self.assertEqual(self.status.errors, [])
+        md = (self.dir / "transcript.md").read_text(encoding="utf-8")
+        self.assertIn("後面接續", md)
+
+    def test_no_skipped_chunks_output_matches_plain_writer_byte_for_byte(self):
+        ref_dir = self.dir / "ref"
+        ref_dir.mkdir()
+        ref = T.TranscriptWriter(ref_dir, "計概", 300, 2.5, 180, opencc=False)
+        self.addCleanup(lambda: [fh.close() for fh in (ref.md, ref.srt) if not fh.closed])
+        ref.add([(0.0, 2.0, "第一句")])
+        ref.add([(10.0, 12.0, "第二句")])
+        ref.close()
+
+        pcm10 = b"\x00\x01" * int(T.SR * 10)
+        self.h.q.put((0.0, pcm10, 1.0, 0.0))
+        self.h.q.put((10.0, pcm10, 1.0, 0.0))
+        self.h.q.put(None)
+        texts = iter(["第一句", "第二句"])
+
+        def fake_process(start, _pcm, _dur, _wall, _tail):
+            return self.h.writer.add([(start, start + 2.0, next(texts))])
+
+        with mock.patch.object(_Harness, "_process", side_effect=fake_process):
+            self.h._worker()
+        self.h.writer.close()
+
+        self.assertEqual((self.dir / "transcript.md").read_text(encoding="utf-8"),
+                         (ref_dir / "transcript.md").read_text(encoding="utf-8"))
+        self.assertEqual((self.dir / "transcript.srt").read_text(encoding="utf-8"),
+                         (ref_dir / "transcript.srt").read_text(encoding="utf-8"))
 
 
 class _FakeProc:
