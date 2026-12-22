@@ -52,6 +52,85 @@ class MeetingConfigTests(unittest.TestCase):
             C.load_meeting('only-course')
         self.assertEqual(list(self.meetings.iterdir()), [])
 
+    def test_default_prompt_contract_and_local_lecture_prompt_is_isolated(self):
+        default = C.load_toml(C.DEFAULT_FILE)['whisper']
+        self.assertEqual(default['prompt'], '以下是繁體中文的大學課堂內容，老師會中英夾雜地講解。')
+        self.assertEqual(default['meeting_prompt'], '以下是繁體中文的工作會議內容，多人討論，中英夾雜。')
+        self.local.write_text('[whisper]\nprompt="本機課堂提示"\nterms=["API"]\n', encoding='utf-8')
+        self.write()
+        for cfg in (C.load_meeting(), C.load_meeting('same')):
+            self.assertEqual(cfg.get('whisper.prompt'), default['meeting_prompt'])
+            self.assertEqual(cfg.whisper_prompt(), default['meeting_prompt'] + '本課術語：API。')
+            self.assertEqual(cfg.warnings, [])
+        lecture, _ = C.load()
+        self.assertEqual(lecture.whisper_prompt(), '本機課堂提示本課術語：API。')
+
+    def test_meeting_prompt_merge_and_explicit_prompt_precedence(self):
+        self.local.write_text('[whisper]\nprompt="本機課堂提示"\nmeeting_prompt="本機會議提示"\n', encoding='utf-8')
+        self.write(text='[whisper]\nmeeting_prompt="本場會議提示"\nterms=["API"]\n')
+        self.assertEqual(C.load_meeting().whisper_prompt(), '本機會議提示')
+        self.assertEqual(C.load_meeting('same').whisper_prompt(), '本場會議提示本課術語：API。')
+        self.assertEqual(C.load_meeting('same', sets=['whisper.meeting_prompt=CLI會議提示']).whisper_prompt(),
+                         'CLI會議提示本課術語：API。')
+        lecture_prompt = C.load_toml(C.DEFAULT_FILE)['whisper']['prompt']
+        # An explicit override remains explicit even when it equals the lecture default.
+        for prompt in ('專用提示', lecture_prompt, ''):
+            with self.subTest(prompt=prompt):
+                self.write(text=C.dump_toml({'whisper': {'prompt': prompt}}))
+                self.assertEqual(C.load_meeting('same').whisper_prompt(), prompt)
+                cfg = C.load_meeting('same', sets=['whisper.meeting_prompt=CLI會議提示',
+                                                 'whisper.prompt=命令列提示'])
+                self.assertEqual(cfg.whisper_prompt(), '命令列提示')
+                cfg = C.load_meeting('same', sets=['whisper.prompt=' + C._val(prompt)])
+                self.assertEqual(cfg.whisper_prompt(), prompt)
+
+    def test_old_snapshot_lecture_default_migrates_without_rewriting_snapshot(self):
+        from core.cli import _meeting_diarize_config
+        default = C.load_toml(C.DEFAULT_FILE)
+        self.local.write_text('[whisper]\nprompt="本機課堂提示"\n', encoding='utf-8')
+        data = C.deep_merge(default, {'work': {'type': 'meeting'}, 'meeting': {'name': 'Old'},
+                                      'whisper': {'terms': ['API']}})
+        del data['whisper']['meeting_prompt']
+        used = self.root / 'config.used.toml'
+        used.write_text(C.dump_toml(data), encoding='utf-8')
+        before = used.read_bytes()
+        cfg = _meeting_diarize_config(self.root, [], 3)
+        self.assertEqual(cfg.whisper_prompt(), default['whisper']['meeting_prompt'] + '本課術語：API。')
+        self.assertEqual(used.read_bytes(), before)
+        cfg, _ = C.load(course_file=used)
+        self.assertEqual(cfg.whisper_prompt(), default['whisper']['meeting_prompt'] + '本課術語：API。')
+
+    def test_snapshot_keeps_custom_prompt_and_recorded_meeting_prompt(self):
+        from core.cli import _meeting_diarize_config
+        self.local.write_text('[whisper]\nmeeting_prompt="後來改的全域提示"\n', encoding='utf-8')
+        default = C.load_toml(C.DEFAULT_FILE)
+        for prompt, expected in (('錄音時指定的提示', '錄音時指定的提示'), ('', ''),
+                                 (default['whisper']['prompt'], '錄音時會議提示')):
+            with self.subTest(prompt=prompt):
+                data = C.deep_merge(default, {'work': {'type': 'meeting'}, 'meeting': {'name': 'Old'},
+                                              'whisper': {'prompt': prompt, 'meeting_prompt': '錄音時會議提示'}})
+                (self.root / 'config.used.toml').write_text(C.dump_toml(data), encoding='utf-8')
+                self.assertEqual(_meeting_diarize_config(self.root, [], 3).whisper_prompt(), expected)
+
+    def test_lecture_prompt_and_terms_precedence_is_unchanged(self):
+        default = C.load_toml(C.DEFAULT_FILE)['whisper']['prompt']
+        self.assertEqual(C.load()[0].whisper_prompt(), default)
+        self.local.write_text('[whisper]\nprompt="本機課堂提示"\nmeeting_prompt="會議提示"\n', encoding='utf-8')
+        (self.courses / 'same.toml').write_text('[whisper]\nprompt="課程提示"\nterms=["CPU", "API"]\n', encoding='utf-8')
+        self.assertEqual(C.load('same')[0].whisper_prompt(), '課程提示本課術語：CPU、API。')
+        cfg, _ = C.load('same', sets=['whisper.prompt=命令列提示'])
+        self.assertEqual(cfg.whisper_prompt(), '命令列提示本課術語：CPU、API。')
+
+    def test_meeting_prompt_must_be_a_string_even_with_explicit_prompt(self):
+        for value in (True, 3, []):
+            with self.subTest(value=value):
+                self.write(text=C.dump_toml({'whisper': {'meeting_prompt': value, 'prompt': '明確提示'}}))
+                with self.assertRaises(C.ConfigError):
+                    C.load_meeting('same')
+        self.write()
+        with self.assertRaises(C.ConfigError):
+            C.load_meeting('same', sets=['whisper.meeting_prompt=3'])
+
     def test_empty_name_uses_id_and_defaults_query_needs_no_file(self):
         self.write(text='[meeting]\nname=""\n')
         self.assertEqual(C.load_meeting('same').meeting_name, 'same')
