@@ -282,3 +282,8 @@ Claude 已在 Linux 真機 main `e9cf85e` 驗過錄音、匯入、停止／強�
 - Static validation／Mock test：CSS 回歸檢查限制外層 grid、保留 history overflow-x:auto；前端測試確認送出 staged path 與原始名稱。
 - Manual test（六場 fixture，沒有音訊引擎）：瀏覽器在 1024px／800px 寬度下，工作台寬度分別為 717.3px／511.2px，等於可用容器寬度；歷史列 scrollWidth=1360px、clientWidth=666px／460px，限制在自己的容器中。所有會議卡片與開始辨識按鈕均位於容器內，並可捲動選到第六張卡片。
 - Hardware test：本次未執行；Not tested：上述兩項修正的 Linux 真實 UI 複驗由 Claude 接續，Windows basic 仍由 maintainer 觸發。
+
+
+## 即時轉錄「判定無人聲」略過標記（#131）
+
+即時轉錄（課堂與會議共用 `core/transcribe.py`）遇到 `voiced < vad.min_voiced` 而略過段落時，除保留 `session.log` 原有紀錄外，會於 `transcript.md` 寫入獨立引用標記（`> ⚠ 判定無人聲，HH:MM:SS–HH:MM:SS（X.X 秒）未轉錄`），讓讀者能辨識漏段位置。連續略過的段落會合併為一筆標記（起點取第一段、終點取最後一段），在下一個有聲段落、失敗缺口或正常收尾時寫出；強制結束時最後一筆尚未寫出的標記可遺失。標記寫入失敗（`OSError`）只記 log、不中斷轉錄。此標記不寫入 `transcript.srt`，不計入 `gaps`、`lost_seconds` 或 `status.error`，不變更 schema 與 exit code，並由 `core/summarize.py` 自字數計算與 LLM 輸入排除。VAD 門檻與噪音底線維持不變。

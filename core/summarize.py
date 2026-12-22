@@ -19,12 +19,18 @@ from datetime import datetime
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from .transcribe import GAP_MARK, parse_srt
+from .transcribe import GAP_MARK, SILENT_MARK, parse_srt
 from .util import atomic_write, hms, log, opencc_available, opencc_convert, parse_hms
 
 HEADER_RE = re.compile(r"^## (\d{2}:\d{2}:\d{2})[ \t]*$", re.M)
 STAMP_RE = re.compile(r"`(\d{2}:\d{2}:\d{2})`")
 THINK_RE = re.compile(r"(?s)<think>.*?</think>")
+_EXCLUDED_MARKS = (GAP_MARK, SILENT_MARK)
+
+
+def _strip_markers(text):
+    return "\n".join(line for line in text.split("\n")
+                     if not line.startswith(_EXCLUDED_MARKS))
 
 SCHEMA = {
     "type": "object",
@@ -63,7 +69,7 @@ class Section:
 
     @property
     def chars(self):
-        return len(re.sub(r"\s", "", STAMP_RE.sub("", self.body)))
+        return len(re.sub(r"\s", "", STAMP_RE.sub("", _strip_markers(self.body))))
 
 
 def parse_sections(text):
@@ -276,9 +282,7 @@ class Summarizer:
 
     @staticmethod
     def _prep_body(block):
-        text = "\n\n".join(s.body for s in block)
-        text = "\n".join(line for line in text.split("\n")
-                         if not line.startswith(GAP_MARK))
+        text = _strip_markers("\n\n".join(s.body for s in block))
         text = re.sub(r"[，、]?…+[，、]?", "…", text)
         text = re.sub(r"(…\s*){2,}", "…", text)
         return text

@@ -341,6 +341,19 @@ class TranscriptWriterLayoutTests(unittest.TestCase):
         w.close()
         self.assertEqual(self._md().rstrip("\n"), before.rstrip("\n"))
 
+    def test_add_silent_writes_standalone_marker_without_affecting_srt_or_gaps(self):
+        w = self._writer()
+        w.add([(0.0, 2.0, "沒有句號的前段")])
+        w.add_silent(600.0, 612.0)
+        w.add([(612.0, 614.0, "後段")])
+        w.close()
+        md = self._md()
+        self.assertIn("沒有句號的前段。\n\n> ⚠ 判定無人聲，00:10:00–00:10:12（12.0 秒）未轉錄\n\n## 00:10:12\n\n`00:10:12` 後段。", md)
+        self.assertEqual(w.gaps, 0)
+        srt = self._srt()
+        self.assertNotIn(T.SILENT_MARK, srt)
+        self.assertNotIn("未轉錄", srt)
+
 
 class SplitSentencesTests(unittest.TestCase):
     def test_long_cue_is_split_and_time_shared_by_character_count(self):
