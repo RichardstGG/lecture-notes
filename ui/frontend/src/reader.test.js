@@ -180,4 +180,108 @@ describe("independent reader", () => {
     audio.dispatchEvent(new Event("loadedmetadata"));
     expect(audio.play).toHaveBeenCalledTimes(2);
   });
+
+  it("toggles live audio with fresh URLs and makes sentence/native playback mutually exclusive", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({ ...snapshot, audio: true, live_audio: true,
+      transcript: { content: "`00:00:01` 一句" } })));
+    const audio = document.getElementById("audio");
+    const live = document.getElementById("live-audio");
+    Object.defineProperty(audio, "readyState", { configurable: true, value: 1 });
+    new Function(script)();
+    await flush();
+    const toggle = document.getElementById("live-toggle");
+    expect(document.getElementById("live-player").hidden).toBe(false);
+    expect(document.getElementById("live-player").textContent).toContain("現場音訊約延遲數秒");
+    toggle.click();
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(toggle.textContent).toBe("停止收聽");
+    expect(live.src).toContain("/share/v1/audio/live?r=");
+    expect(vi.mocked(audio.pause).mock.contexts).toContain(audio);
+    const first = live.src;
+    toggle.click();
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(vi.mocked(live.load).mock.contexts).toContain(live);
+    toggle.click();
+    expect(live.src).not.toBe(first);
+    document.querySelector("#transcript button").click();
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(audio.currentTime).toBe(1);
+    toggle.click();
+    audio.dispatchEvent(new Event("play"));
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(document.getElementById("live-status").textContent).toBe("");
+  });
+
+  it("shows interrupted live audio and reconnects only on a manual click", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(response({ ...snapshot, live_audio: true }))));
+    new Function(script)();
+    await flush();
+    const live = document.getElementById("live-audio");
+    const toggle = document.getElementById("live-toggle");
+    for (const event of ["error", "ended"]) {
+      toggle.click();
+      const src = live.src;
+      live.dispatchEvent(new Event(event));
+      expect(document.getElementById("live-status").textContent).toBe("現場音訊中斷");
+      expect(toggle.textContent).toBe("重新連線");
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      expect(live.hasAttribute("src")).toBe(false);
+      vi.mocked(live.play).mockClear();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(live.play).not.toHaveBeenCalled();
+      toggle.click();
+      expect(live.src).not.toBe(src);
+      expect(document.getElementById("live-status").textContent).toBe("");
+      toggle.click();
+    }
+    vi.mocked(live.play).mockRejectedValueOnce(new Error("unsupported format"));
+    toggle.click();
+    await flush();
+    expect(document.getElementById("live-status").textContent).toBe("現場音訊中斷");
+  });
+
+  it("stops and hides live audio when recording finishes, access is revoked, or the visitor leaves", async () => {
+    const data = { ...snapshot, audio: true, live_audio: true };
+    const fetch = vi.fn().mockResolvedValue(response(data));
+    vi.stubGlobal("fetch", fetch);
+    new Function(script)();
+    await flush();
+    const live = document.getElementById("live-audio");
+    const toggle = document.getElementById("live-toggle");
+    toggle.click();
+    fetch.mockImplementation(() => Promise.resolve(response({ ...data, live_audio: false, phase: "finishing" })));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.getElementById("live-player").hidden).toBe(true);
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(document.getElementById("audio-player").hidden).toBe(false);
+    fetch.mockImplementation(() => Promise.resolve(response(data)));
+    await vi.advanceTimersByTimeAsync(2000);
+    toggle.click();
+    fetch.mockResolvedValueOnce(response({ error: { message: "已關閉" } }, 410));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(document.getElementById("live-player").hidden).toBe(true);
+  });
+
+  it("ignores a stale play rejection after live audio is stopped and restarted", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(() => Promise.resolve(response({ ...snapshot, live_audio: true }))));
+    new Function(script)();
+    await flush();
+    const live = document.getElementById("live-audio");
+    const toggle = document.getElementById("live-toggle");
+    let reject;
+    vi.mocked(live.play).mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail; }));
+    toggle.click();
+    toggle.click();
+    toggle.click();
+    reject(new Error("old attempt"));
+    await flush();
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    document.getElementById("leave").click();
+    await flush();
+    expect(live.hasAttribute("src")).toBe(false);
+    expect(document.getElementById("live-player").hidden).toBe(true);
+  });
 });

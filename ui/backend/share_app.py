@@ -1,18 +1,110 @@
 """Independent LAN HTTP application; deliberately imports no control application."""
+import asyncio
 import hashlib
 import json
 import mimetypes
+import os
+import stat
+import time
 from pathlib import Path
 
 import anyio
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .sharing import ShareError
 
 COOKIE = 'lecture_share_guest'
 STATIC = Path(__file__).with_name('share_static')
+LIVE_TAIL_BYTES = 3 * 32000 // 8  # About three seconds of the existing 32 kbps recording.
+
+
+def _ogg_page(stream):
+    """Read one complete page using its lacing table, retaining a partial tail."""
+    offset = stream.tell()
+    header = stream.read(27)
+    if len(header) == 27 and header[:5] != b'OggS\0':
+        raise ValueError('invalid Ogg page')
+    if len(header) == 27:
+        segments = stream.read(header[26])
+        if len(segments) == header[26]:
+            body = stream.read(sum(segments))
+            if len(body) == sum(segments):
+                return header + segments + body
+    stream.seek(offset)
+    return None
+
+
+def _open_live_audio(path):
+    # Do not follow a replacement symlink or block on a replacement FIFO.
+    flags = (os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+             | getattr(os, 'O_BINARY', 0))
+    fd = os.open(path, flags)
+    stream = os.fdopen(fd, 'rb')
+    try:
+        info = os.fstat(stream.fileno())
+        current = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or not stat.S_ISREG(current.st_mode)
+                or (info.st_dev, info.st_ino) != (current.st_dev, current.st_ino)):
+            raise ValueError('recording changed')
+        headers = []
+        for signature in (b'OpusHead', b'OpusTags'):
+            page = _ogg_page(stream)
+            if page is None or not page[27 + page[26]:].startswith(signature):
+                raise ValueError('Opus headers unavailable')
+            headers.append(page)
+        stream.seek(max(stream.tell(), info.st_size - LIVE_TAIL_BYTES))
+        return stream, headers, info
+    except BaseException:
+        stream.close()
+        raise
+
+
+def _live_page(stream, serial, resync):
+    if resync:
+        offset = stream.tell()
+        data = stream.read(65536)  # Bounded search; never read the whole recording.
+        candidate = data.find(b'OggS')
+        while candidate >= 0:
+            header = data[candidate:candidate + 27]
+            if len(header) < 27 or (header[:5] == b'OggS\0' and header[14:18] == serial):
+                stream.seek(offset + candidate)
+                break
+            candidate = data.find(b'OggS', candidate + 1)
+        else:
+            stream.seek(offset + max(0, len(data) - 3))
+            return None
+    page = _ogg_page(stream)
+    if page is not None and page[14:18] != serial:
+        raise ValueError('recording changed')
+    return page
+
+
+class LiveAudioResponse(StreamingResponse):
+    """Release both the file and visitor slot even on ASGI cancellation."""
+
+    def __init__(self, content, stream, room, credential):
+        super().__init__(content, media_type='audio/ogg')
+        self.stream, self.room, self.credential = stream, room, credential
+
+    async def __call__(self, scope, receive, send):
+        try:
+            # Monitor disconnects even with ASGI 2.4, whose default response only
+            # notices a broken connection on the next send (possibly 30s later).
+            async with anyio.create_task_group() as tasks:
+                async def send_stream():
+                    try:
+                        await self.stream_response(send)
+                    finally:
+                        tasks.cancel_scope.cancel()
+
+                tasks.start_soon(send_stream)
+                await self.listen_for_disconnect(receive)
+                tasks.cancel_scope.cancel()
+        finally:
+            self.stream.close()
+            self.room.live_streams.discard(self.credential)
 
 
 class AudioFileResponse(FileResponse):
@@ -45,7 +137,8 @@ class JoinRequest(BaseModel):
     nickname: str = Field(min_length=1, max_length=40)
 
 
-def create_share_app(room, authority, *, all_interfaces=False):
+def create_share_app(room, authority, *, all_interfaces=False,
+                     live_poll_seconds=0.5, live_idle_seconds=30, live_clock=time.monotonic):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.exception_handler(ShareError)
@@ -99,7 +192,8 @@ def create_share_app(room, authority, *, all_interfaces=False):
     async def snapshot(request: Request):
         room.authorize(request.cookies.get(COOKIE))
         data = room.snapshot()
-        marker = json.dumps([data['version'], data['work_type'], data['course'], data['phase'], data['audio']], ensure_ascii=False)
+        marker = json.dumps([data['version'], data['work_type'], data['course'], data['phase'],
+                             data['audio'], data['live_audio']], ensure_ascii=False)
         etag = '"' + hashlib.sha256(marker.encode()).hexdigest() + '"'
         if request.headers.get('if-none-match') == etag:
             return Response(status_code=304, headers={'ETag': etag})
@@ -125,6 +219,67 @@ def create_share_app(room, authority, *, all_interfaces=False):
         # No filename: FileResponse supports Range without Content-Disposition.
         return AudioFileResponse(path, stat_result=stat,
                                  media_type=mimetypes.guess_type(path.name)[0] or 'application/octet-stream')
+
+    @app.get('/share/v1/audio/live')
+    async def live_audio(request: Request):
+        credential = request.cookies.get(COOKIE)
+        visitor = room.authorize(credential)
+        if not room.share_audio:
+            return Response(status_code=404)
+        sessions, session_id = room.sessions, room.session_id
+        path = await anyio.to_thread.run_sync(sessions.live_audio_for, session_id)
+        if path is None:
+            return Response(status_code=404)
+        if credential in room.live_streams:
+            raise ShareError('live_audio_busy', '此訪客已在收聽現場，請先停止原連線。', 409)
+        room.live_streams.add(credential)
+        stream = None
+        try:
+            stream, headers, original = await anyio.to_thread.run_sync(_open_live_audio, path)
+        except (OSError, ValueError):
+            room.live_streams.discard(credential)
+            return Response(status_code=404)
+        except BaseException:
+            if stream is not None:
+                stream.close()
+            room.live_streams.discard(credential)
+            raise
+
+        def current_file():
+            if sessions.live_audio_for(session_id) != path:
+                return None
+            info = path.lstat()
+            return info if (info.st_dev, info.st_ino) == (original.st_dev, original.st_ino) else None
+
+        async def chunks():
+            last_size, last_data = original.st_size, live_clock()
+            pending_headers = headers
+            resync = True
+            try:
+                while (room.active and room.share_audio and room.visitors.get(credential) is visitor
+                       and room.online(visitor)):
+                    info = await anyio.to_thread.run_sync(current_file)
+                    if info is None or info.st_size < last_size:
+                        return
+                    if info.st_size != last_size:
+                        last_size, last_data = info.st_size, live_clock()
+                    if live_clock() - last_data >= live_idle_seconds:
+                        return
+                    if pending_headers:
+                        for page in pending_headers:
+                            yield page
+                        pending_headers = None
+                    page = await anyio.to_thread.run_sync(_live_page, stream, headers[0][14:18], resync)
+                    if page is not None:
+                        resync = False
+                        yield page
+                    else:
+                        await asyncio.sleep(live_poll_seconds)
+            except (OSError, ValueError, ShareError):
+                return  # A recording/publication race ends the stream without exposing paths.
+
+        # Range is deliberately ignored: this is a new, unbounded live resource.
+        return LiveAudioResponse(chunks(), stream, room, credential)
 
     @app.get('/share/v1/download/{target}')
     async def download(target: str, request: Request):

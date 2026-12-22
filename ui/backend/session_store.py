@@ -345,6 +345,27 @@ class SessionStore:
                 "session_unavailable", f"Unable to read session: {exc}",
             ) from exc
 
+    @staticmethod
+    def _audio_file(path, audio):
+        if audio.is_symlink() or not audio.is_file() or audio.resolve().parent != path:
+            return None
+        return audio
+
+    def _recording_audio(self, path):
+        recordings = list(path.glob('recording_*.ogg'))
+        return self._audio_file(path, recordings[0]) if len(recordings) == 1 else None
+
+    def live_audio_for(self, session_id):
+        """Only the unique growing recording of an actively recording session."""
+        try:
+            path = self._session_dir(session_id)
+            summary = self._summary(path)
+            if summary['work_type'] in ('lecture', 'meeting') and summary['phase'] == 'recording':
+                return self._recording_audio(path)
+        except (SessionStoreError, OSError):
+            pass
+        return None
+
     def audio_for(self, session_id):
         """Resolve only an unambiguous, regular audio file inside this session.
 
@@ -361,15 +382,10 @@ class SessionStore:
                     return None
                 audio = path / source['path']
             elif work_type in ('lecture', 'meeting'):
-                recordings = list(path.glob('recording_*.ogg'))
-                if len(recordings) != 1:
-                    return None
-                audio = recordings[0]
+                return self._recording_audio(path)
             else:
                 return None
-            if audio.is_symlink() or not audio.is_file() or audio.resolve().parent != path:
-                return None
-            return audio
+            return self._audio_file(path, audio)
         except (SessionStoreError, OSError):
             return None
 
