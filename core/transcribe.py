@@ -791,6 +791,7 @@ class Transcriber:
         reader.join(timeout=5)
         capture_report = None
         native_report = None
+        native_problem = None
         if self.capture_sources:
             # 沒有單一 ffmpeg：「失敗」= 一開始就沒能開始，或兩路都沒撐到最後。
             # 只有一路故障算降級（degraded），錄音本身是成功的，細節在 capture_session。
@@ -808,6 +809,8 @@ class Transcriber:
             ffmpeg_failed = rc not in (0, 255, -2, -15) and not self.stopping
             native_report = P.native_capture_report(self.proc)
             native_problem = P.native_capture_problem(self.proc)
+            for change in P.native_capture_format_changes(self.proc):
+                self._report_native_format_change(change, rc)
             if native_problem:
                 ffmpeg_failed = True
                 log(f"✖ macOS 原生擷取失敗：{native_problem}")
@@ -833,10 +836,12 @@ class Transcriber:
                 f"有 {len(self.gaps)} 段共 {lost:.0f} 秒沒有轉錄成功，"
                 f"逐字稿中已標出缺口")
         elif ffmpeg_failed and total == 0:
-            why = "雙來源擷取失敗，原因見上方" if self.capture_sources else f"ffmpeg 結束代碼 {rc}"
+            why = ("雙來源擷取失敗，原因見上方" if self.capture_sources else
+                   "macOS 原生擷取停止，原因見上方" if native_problem else f"ffmpeg 結束代碼 {rc}")
             log(f"✖ 沒有讀到任何音訊（{why}），逐字稿是空的")
         elif ffmpeg_failed:
-            why = "兩路來源都故障了" if self.capture_sources else f"ffmpeg 結束代碼 {rc}"
+            why = ("兩路來源都故障了" if self.capture_sources else
+                   "macOS 原生擷取已停止（原因見上方）" if native_problem else f"ffmpeg 結束代碼 {rc}")
             log(f"⚠ 轉錄結束：總長 {hms(total)}，轉錄 {speed:.1f}x 速；"
                 f"但{why}，錄音或音檔可能不完整")
         else:
@@ -854,6 +859,35 @@ class Transcriber:
             result["capture_session"] = capture_report
             result["degraded"] = bool(capture_report.get("degraded"))
         return result
+
+    def _report_native_format_change(self, change, returncode):
+        """使用既有事件 detail；成功 helper 也回報轉換，不改 schema。"""
+        finalized = change["drained"] and returncode == 0
+        msg = (f"macOS 音訊格式在 {change['at_seconds']:.3f} 秒改變"
+               f"（裝置/輸出 PCM：{change['from']} → {change['to']}）；")
+        if change["outcome"] == "converted":
+            msg += f"已轉換並繼續錄音，固定輸出 {change['output_format']}；保留 PTS 缺口，不補靜音。"
+        elif change["outcome"] == "unconfirmed":
+            msg += ("本次切換尚未收到可用的 PCM，無法確認已轉換並繼續；"
+                    "若為最後一次切換，錄音可能不完整，請確認裝置後重新開錄；"
+                    "已被後續切換取代的中間狀態不代表擷取失敗。")
+        else:
+            msg += (f"輸出格式仍改變，錄音已停止，最後收到 {change['recorded_until_seconds']:.3f} 秒。"
+                    "請確認輸入裝置後重新執行 lec run 開始另一場錄音。")
+        log(f"⚠ {msg}")
+        if self.recording_path:
+            if finalized:
+                log(f"▶ 已接收的音訊已寫完並完成封裝：{self.recording_path}；"
+                    "可用 lec run <課程> --file <錄音路徑> 重新處理。")
+            else:
+                log(f"⚠ 無法確認錄音完整（writer 未排空或 ffmpeg 未正常退出）："
+                    f"{self.recording_path}；請先檢查檔案能否解碼。")
+        else:
+            log("⚠ 未啟用 keep_recording，沒有錄音存檔；已收到的音訊仍會完成轉錄。")
+        if self.status:
+            self.status.event("capture_format_changed", message=msg,
+                              detail={**change, "finalized": finalized,
+                                      "recording_path": str(self.recording_path) if self.recording_path else None})
 
     def _check_capture(self, native_report=None):
         """錄音存檔與原生 PTS 的完整性；helper 成功退出也保留診斷。"""

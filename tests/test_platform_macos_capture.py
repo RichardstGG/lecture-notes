@@ -99,9 +99,82 @@ class CaptureProcessTests(unittest.TestCase):
         self.assertIsNone(proc.capture_report)
         self.assertIn("沒有診斷資訊", proc.capture_problem)
 
+    def test_format_change_keeps_drain_result_and_original_ffmpeg_exit_code(self):
+        change = {"from": "48000.0/1/32/true", "to": "16000.0/1/16/false",
+                  "at_seconds": 10.5, "recorded_until_seconds": 10.0, "drained": True, "outcome": "stopped"}
+        report = {"audio_seconds": 10.0, "pts_span_seconds": 10.0, "callbacks": 100,
+                  "gap_count": 0, "lost_seconds": 0, "wall_seconds": 10.5,
+                  "error": "PCM format changed during recording"}
+        for drained in (True, False):
+            with self.subTest(drained=drained):
+                change["drained"] = drained
+                proc = self.make_process(helper_code=1)
+                proc.diagnostics = io.BytesIO(("native capture format change: " + json.dumps(change)
+                                              + "\nnative capture: " + json.dumps(report) + "\n").encode())
+                self.assertEqual(proc.wait(), 0)
+                self.assertEqual(P.native_capture_format_changes(proc), [change])
+                self.assertEqual(P.native_capture_report(proc), report)
+                self.assertIn("helper 結束代碼 1", P.native_capture_problem(proc))
+                proc.proc.send_signal.assert_not_called()
+                proc.helper.terminate.assert_not_called()
+                self.assertEqual(proc.wait(), 0)
+                self.assertEqual(P.native_capture_format_changes(proc), [change])
+
+    def test_successful_helper_preserves_each_converted_device_change_once(self):
+        changes = [{"from": "48000.0/1/32/true", "to": "16000.0/1/16/false",
+                    "at_seconds": 10.5, "recorded_until_seconds": 10.51, "drained": True,
+                    "outcome": "converted", "output_format": "48000.0/1/32/true"},
+                   {"from": "16000.0/1/16/false", "to": "48000.0/1/32/true",
+                    "at_seconds": 20.5, "recorded_until_seconds": 20.51, "drained": True,
+                    "outcome": "converted", "output_format": "48000.0/1/32/true"}]
+        proc = self.make_process()
+        proc.diagnostics = io.BytesIO(("".join("native capture format change: " + json.dumps(c) + "\n"
+                                             for c in changes) + "unrelated stderr\n" * 5000).encode())
+        self.assertEqual(proc.wait(), 0)
+        self.assertEqual(P.native_capture_format_changes(proc), changes)
+        self.assertIsNone(P.native_capture_problem(proc))
+        self.assertEqual(proc.wait(), 0)
+        self.assertEqual(P.native_capture_format_changes(proc), changes)
+
+    def test_only_a_trailing_unconfirmed_change_makes_capture_incomplete(self):
+        base = {"from": "A", "to": "B", "at_seconds": 1.0,
+                "recorded_until_seconds": 1.0, "drained": True, "outcome": "unconfirmed"}
+        for last_outcome in ("unconfirmed", "converted"):
+            with self.subTest(last_outcome=last_outcome):
+                changes = [base, {**base, "from": "B", "to": "A", "outcome": last_outcome,
+                                  "output_format": "fixed"}]
+                proc = self.make_process()
+                proc.diagnostics = io.BytesIO("".join(
+                    "native capture format change: " + json.dumps(c) + "\n" for c in changes).encode())
+                proc.send_signal(signal.SIGINT)  # 正常 stop 也不可掩蓋最後一次未確認。
+                self.assertEqual(proc.wait(), 0)
+                self.assertEqual(P.native_capture_format_changes(proc), changes)
+                if last_outcome == "unconfirmed":
+                    self.assertIn("最後一次裝置格式切換後未再收到可用 PCM", P.native_capture_problem(proc))
+                else:
+                    self.assertIsNone(P.native_capture_problem(proc))
+
+    def test_invalid_change_diagnostics_do_not_mask_the_capture_problem(self):
+        valid = {"from": "48000.0/1/32/true", "to": "16000.0/1/16/false",
+                 "at_seconds": 10.5, "recorded_until_seconds": 10.0, "drained": True, "outcome": "stopped"}
+        values = [None, [], {**valid, "drained": 1}, {**valid, "from": ""},
+                  {**valid, "at_seconds": -1}, {**valid, "at_seconds": float("nan")},
+                  {**valid, "recorded_until_seconds": "oops"}, {**valid, "outcome": "unknown"},
+                  {**valid, "outcome": "converted"},
+                  {**valid, "outcome": "converted", "output_format": ""}]
+        lines = [json.dumps(v) for v in values] + ["{"]
+        for line in lines:
+            with self.subTest(line=line):
+                proc = self.make_process(helper_code=1)
+                proc.diagnostics = io.BytesIO(("native capture format change: " + line).encode())
+                self.assertEqual(proc.wait(), 0)
+                self.assertEqual(P.native_capture_format_changes(proc), [])
+                self.assertIn("helper 結束代碼 1", P.native_capture_problem(proc))
+
     def test_non_native_process_has_no_native_error(self):
         self.assertIsNone(P.native_capture_problem(mock.Mock()))
         self.assertIsNone(P.native_capture_report(mock.Mock()))
+        self.assertEqual(P.native_capture_format_changes(mock.Mock()), [])
 
 
 class StartCaptureTests(unittest.TestCase):
@@ -521,6 +594,239 @@ class HelperCacheTests(unittest.TestCase):
 @unittest.skipUnless(P.NAME == "macos" and shutil.which("swiftc") and shutil.which("ffmpeg")
                      and shutil.which("ffprobe"), "synthetic transport test needs macOS Swift and ffmpeg")
 class SwiftTransportTests(unittest.TestCase):
+    def test_fixed_output_continues_device_changes_and_drains_if_conversion_fails(self):
+        """macOS 合成測試：真實 CMSampleBuffer，無麥克風／TCC／實機裝置。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = P._MACOS_CAPTURE_SWIFT.split("let target = CommandLine.arguments[1]")[0]
+            source += r'''
+func sample(rate: Double, channels: UInt32, bits: UInt32, pts: Double,
+            flags: AudioFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked) -> CMSampleBuffer {
+    let frames = 480
+    let width = channels * (bits / 8)
+    var f = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
+        mFormatFlags: flags,
+        mBytesPerPacket: width, mFramesPerPacket: 1, mBytesPerFrame: width,
+        mChannelsPerFrame: channels, mBitsPerChannel: bits, mReserved: 0)
+    var desc: CMAudioFormatDescription? = nil
+    precondition(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: &f,
+        layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil,
+        extensions: nil, formatDescriptionOut: &desc) == noErr)
+    var block: CMBlockBuffer? = nil
+    let length = frames * Int(width)
+    precondition(CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault,
+        memoryBlock: nil, blockLength: length, blockAllocator: kCFAllocatorDefault,
+        customBlockSource: nil, offsetToData: 0, dataLength: length, flags: 0,
+        blockBufferOut: &block) == noErr)
+    precondition(CMBlockBufferFillDataBytes(with: 0, blockBuffer: block!,
+        offsetIntoDestination: 0, dataLength: length) == noErr)
+    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: Int32(rate)),
+        presentationTimeStamp: CMTime(seconds: pts, preferredTimescale: 1000000),
+        decodeTimeStamp: .invalid)
+    var sampleSize = Int(width)
+    var result: CMSampleBuffer? = nil
+    precondition(CMSampleBufferCreateReady(allocator: kCFAllocatorDefault, dataBuffer: block,
+        formatDescription: desc, sampleCount: frames, sampleTimingEntryCount: 1,
+        sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize,
+        sampleBufferOut: &result) == noErr)
+    return result!
+}
+if CommandLine.arguments[1] == "blocked-change" {
+    let blocked = Receiver()
+    blocked.enqueue(Data(count: 8*1024*1024))
+    blocked.formatChange = ["from": "48000/1/16/false", "to": "16000/1/16/false", "outcome": "stopped"]
+    blocked.finishWriting()
+    precondition(blocked.error() == "PCM writer drain timed out after format change")
+    exit(1)
+}
+// audioSettings 值的型別與可支援／fallback 格式。
+for (bits, float) in [(UInt32(16), false), (24, false), (32, false), (32, true)] {
+    var f = AudioStreamBasicDescription()
+    f.mFormatID = kAudioFormatLinearPCM; f.mSampleRate = 44100; f.mChannelsPerFrame = 2
+    f.mBitsPerChannel = bits
+    f.mFormatFlags = float ? kAudioFormatFlagIsFloat : kAudioFormatFlagIsSignedInteger
+    let settings = pcmSettings(f)!
+    precondition(settings[AVFormatIDKey] as! UInt32 == kAudioFormatLinearPCM)
+    precondition(settings[AVSampleRateKey] as! Double == 44100)
+    precondition(settings[AVNumberOfChannelsKey] as! Int == 2)
+    precondition(settings[AVLinearPCMBitDepthKey] as! Int == Int(bits))
+    precondition(settings[AVLinearPCMIsFloatKey] as! Bool == float)
+    precondition(settings[AVLinearPCMIsNonInterleaved] as! Bool == false)
+    precondition(settings[AVLinearPCMIsBigEndianKey] as! Bool == false)
+    let output = AVCaptureAudioDataOutput()
+    precondition(configureOutput(output, format: f) != nil)
+    let actual = output.audioSettings!
+    for key in settings.keys {
+        precondition((actual[key] as! NSObject).isEqual(settings[key]))
+    }
+}
+var unsupported = AudioStreamBasicDescription()
+unsupported.mFormatID = kAudioFormatLinearPCM; unsupported.mSampleRate = 16000
+unsupported.mChannelsPerFrame = 1; unsupported.mBitsPerChannel = 8
+let fallbackFormats: [AudioStreamBasicDescription?] = [nil, unsupported]
+for f in fallbackFormats {
+    let fallback = pcmSettings(f)!
+    precondition(fallback[AVSampleRateKey] as! Double == 48000)
+    precondition(fallback[AVNumberOfChannelsKey] as! Int == 1)
+    precondition(fallback[AVLinearPCMBitDepthKey] as! Int == 16)
+    precondition(fallback[AVLinearPCMIsFloatKey] as! Bool == false)
+}
+// 多聲道沒有 channel layout：絕不能設定不完整的 audioSettings。
+var surround = unsupported
+surround.mChannelsPerFrame = 6; surround.mBitsPerChannel = 16
+surround.mFormatFlags = kAudioFormatFlagIsSignedInteger
+let nativeOutput = AVCaptureAudioDataOutput()
+let originalSettings = nativeOutput.audioSettings
+precondition(pcmSettings(surround) == nil)
+precondition(configureOutput(nativeOutput, format: surround) == nil)
+precondition((nativeOutput.audioSettings as NSDictionary?) == (originalSettings as NSDictionary?))
+let mode = CommandLine.arguments[1]
+if mode == "startup" {
+    let startup = Receiver()
+    startup.observeDeviceFormat("A")
+    startup.observeDeviceFormat("B")
+    precondition(startup.deviceChanges.isEmpty)
+    let output = AVCaptureAudioDataOutput()
+    startup.requestedFormatKey = configureOutput(output, format: nil)
+    startup.receive(sample(rate: 48000, channels: 1, bits: 16, pts: 100))
+    precondition(startup.callbacks == 1 && startup.deviceChanges.isEmpty)
+    startup.observeDeviceFormat("C")
+    precondition(startup.deviceChanges.count == 1)
+    precondition(startup.deviceChanges[0]["from"] as! String == "B")
+    startup.receive(sample(rate: 48000, channels: 1, bits: 16, pts: 100.01))
+    precondition(startup.deviceChanges[0]["outcome"] as! String == "converted")
+    startup.finishWriting()
+    startup.checkFinalFormat()
+    precondition(startup.error() == nil)
+    let mismatch = Receiver()
+    mismatch.requestedFormatKey = configureOutput(output, format: nil)
+    mismatch.observeDeviceFormat("A"); mismatch.observeDeviceFormat("B")
+    mismatch.receive(sample(rate: 16000, channels: 1, bits: 16, pts: 100))
+    precondition(mismatch.callbacks == 0 && mismatch.deviceChanges.isEmpty)
+    precondition(mismatch.error()!.contains("requested 48000.0/1/16/false"))
+    precondition(mismatch.error()!.contains("actual 16000.0/1/16/false"))
+    // format ID 與 representation flags 即使 rate/channels/bits/float 相同也要能區分。
+    var other = surround
+    other.mFormatID = kAudioFormatMPEG4AAC
+    precondition(pcmKey(other) != pcmKey(surround))
+    let multichannel = Receiver()
+    multichannel.requestedFormatKey = configureOutput(nativeOutput, format: surround)
+    multichannel.observeDeviceFormat("six-channel-A")
+    multichannel.receive(sample(rate: 16000, channels: 6, bits: 16, pts: 100))
+    precondition(multichannel.callbacks == 1 && multichannel.error() == nil)
+    multichannel.observeDeviceFormat("six-channel-B")
+    multichannel.receive(sample(rate: 48000, channels: 6, bits: 16, pts: 100.03))
+    precondition(multichannel.changedFormat() && multichannel.callbacks == 1)
+    multichannel.finishWriting()
+    multichannel.checkFinalFormat()
+    precondition(multichannel.error()!.contains("PCM output format changed"))
+    exit(0)
+}
+let receiver = Receiver()
+receiver.observeDeviceFormat("48000/1/16/false")
+receiver.writer.suspend()
+let continued = ["converted", "a-b-a", "a-b-c"].contains(mode)
+for i in 0..<200 {
+    receiver.receive(sample(rate: 48000, channels: 1, bits: 16,
+        pts: 100 + Double(i)*0.01))
+}
+receiver.observeDeviceFormat("16000/2/24/false")
+receiver.observeDeviceFormat("16000/2/24/false") // 相同裝置格式不能重複記錄。
+let rapid = mode == "a-b-a" || mode == "a-b-c"
+if rapid { receiver.observeDeviceFormat(mode == "a-b-a" ? "48000/1/16/false" : "44100/1/16/false") }
+if continued {
+    // 模擬 AVCaptureAudioDataOutput 已轉換為固定格式的 callback；不代表實機轉換驗證。
+    for i in 200..<400 {
+        receiver.receive(sample(rate: 48000, channels: 1, bits: 16,
+            pts: 100 + Double(i)*0.01 + 0.128))
+    }
+    precondition(!receiver.changedFormat() && receiver.error() == nil)
+    precondition(receiver.callbacks == 400)
+    precondition(abs(receiver.audioSeconds - 4) < 0.000001)
+    precondition(receiver.deviceChanges.count == (rapid ? 2 : 1))
+    if rapid {
+        precondition(receiver.deviceChanges[0]["outcome"] as! String == "unconfirmed")
+        precondition(receiver.deviceChanges[0]["output_format"] == nil)
+    }
+    precondition(receiver.deviceChanges.last!["outcome"] as! String == "converted")
+    precondition(receiver.deviceChanges.last!["output_format"] as! String
+        == "48000.0/1/16/false/\(kAudioFormatLinearPCM)/\(kAudioFormatFlagIsSignedInteger)")
+    precondition(abs(receiver.deviceChanges.last!["at_seconds"] as! Double - 2.128) < 0.000001)
+} else if mode == "unconfirmed" {
+    precondition(receiver.deviceChanges.last!["outcome"] as! String == "unconfirmed")
+} else {
+    receiver.receive(sample(rate: mode == "rate" ? 16000 : 48000,
+        channels: mode == "channels" ? 2 : 1,
+        bits: mode == "bits" ? 24 : (mode == "unsupported" ? 8 : 16), pts: 102.628,
+        flags: mode == "endian" ? kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsBigEndian
+            : (mode == "unsigned" ? kAudioFormatFlagIsPacked : kAudioFormatFlagIsSignedInteger)))
+    receiver.receive(sample(rate: 48000, channels: 1, bits: 16, pts: 103))
+    precondition(receiver.changedFormat() && receiver.error() == nil)
+    precondition(receiver.callbacks == 200)
+    precondition(abs(receiver.audioSeconds - 2) < 0.000001)
+    precondition(receiver.deviceChanges.isEmpty) // 同次裝置切換僅留一筆停止事件。
+    precondition(receiver.formatChange!["outcome"] as! String == "stopped")
+    precondition(receiver.formatChange!["output_from"] as! String != receiver.formatChange!["output_to"] as! String)
+    precondition(abs(receiver.formatChange!["at_seconds"] as! Double - 2.628) < 0.000001)
+    precondition(abs(receiver.formatChange!["recorded_until_seconds"] as! Double - 2) < 0.000001)
+}
+receiver.writer.resume()
+receiver.finishWriting()
+precondition(receiver.error() == nil)
+precondition(receiver.pending == 0)
+receiver.checkFinalFormat()
+if continued { precondition(receiver.error() == nil) } // 中間 unconfirmed 不算失敗。
+else if mode == "unconfirmed" {
+    precondition(receiver.error()!.contains("no usable PCM received after final device format change"))
+} else { precondition(receiver.error()!.contains("PCM output format changed")) }
+// 有觀察到裝置變更但沒有下一個 callback，不能宣稱轉換成功。
+receiver.observeDeviceFormat("44100/1/16/false")
+if continued {
+    receiver.observeDeviceFormat("22050/1/16/false")
+    precondition(receiver.deviceChanges.last!["outcome"] as! String == "unconfirmed")
+    receiver.checkFinalFormat()
+    precondition(receiver.error()!.contains("no usable PCM received after final device format change"))
+}
+'''
+            swift, binary = root / "change.swift", root / "change"
+            full = root / "capture.swift"
+            full.write_text(P._MACOS_CAPTURE_SWIFT, encoding="utf-8")
+            subprocess.run(["swiftc", "-module-cache-path", str(root / "modules"), "-typecheck", str(full)],
+                           capture_output=True, check=True, timeout=120)
+            swift.write_text(source, encoding="utf-8")
+            subprocess.run(["swiftc", "-module-cache-path", str(root / "modules"), str(swift),
+                            "-o", str(binary)], capture_output=True, check=True, timeout=120)
+            subprocess.run([str(binary), "startup"], capture_output=True, check=True, timeout=10)
+            with subprocess.Popen([str(binary), "blocked-change"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) as blocked:
+                try:
+                    self.assertEqual(blocked.wait(timeout=8), 1)
+                finally:
+                    if blocked.poll() is None:
+                        blocked.kill()
+                        blocked.wait()
+            for mode in ("converted", "a-b-a", "a-b-c", "unconfirmed", "rate", "channels", "bits",
+                         "unsupported", "endian", "unsigned"):
+                with self.subTest(mode=mode):
+                    mkv, ogg = root / f"{mode}.mkv", root / f"{mode}.ogg"
+                    with mkv.open("wb") as output:
+                        subprocess.run([str(binary), mode], stdout=output, stderr=subprocess.PIPE,
+                                       check=True, timeout=10)
+                    subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+                                    "-i", str(mkv), "-ac", "1", "-ar", "16000", "-c:a", "libopus",
+                                    str(ogg)], capture_output=True, check=True, timeout=10)
+                    report = T.probe_capture(ogg)
+                    # ffprobe 包含 Opus pre-skip 取整；實際 PCM 樣本數在下方精確核對。
+                    continued = mode in ("converted", "a-b-a", "a-b-c")
+                    duration = 4 if continued else 2
+                    self.assertAlmostEqual(report["audio_seconds"], duration, delta=0.01)
+                    self.assertEqual(report["gap_count"], 1 if continued else 0)
+                    self.assertAlmostEqual(report["lost_seconds"], 0.128 if continued else 0, places=3)
+                    decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(ogg),
+                                              "-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"],
+                                             capture_output=True, check=True, timeout=10)
+                    self.assertEqual(len(decoded.stdout), duration * 16000 * 2)
+
     def test_planar_pcm_backlog_limit_and_capture_gap_survive_opus_encoding(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
