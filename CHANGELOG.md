@@ -17,12 +17,45 @@
 - 日期是台北時間（UTC+8）的合併日期。
 - 這份檔案由 maintainer 累積一批 PR 後交給 Antigravity 更新，再由 Claude 復核。流程和提示詞見 [docs/changelog-update.md](docs/changelog-update.md)。
 
+## v2.2：會議逐字稿品質與自動檢查
+
+修正 whisper 提示詞造成的辨識雜訊、在略過無人聲段落時留下標記，會議分享頁改單欄並支援錄音中逐句播放，同時加入 PR 自動 Linux 檢查。
+
+| 版本 | 合併日期 | PR | 內容 |
+|---|---|---|---|
+| v2.2.06 | 2026-12-22 | [#142](https://github.com/RichardstGG/lecture-notes/pull/142) | 會議分享頁改單欄逐字稿，錄音中即可逐句播放 |
+| v2.2.05 | 2026-12-22 | [#141](https://github.com/RichardstGG/lecture-notes/pull/141) | 會議改用專用提示詞，並濾掉混入逐字稿的提示句 |
+| v2.2.04 | 2026-12-22 | [#139](https://github.com/RichardstGG/lecture-notes/pull/139) | CI 在每個 PR 自動執行 Linux 檢查 |
+| v2.2.03 | 2026-12-22 | [#140](https://github.com/RichardstGG/lecture-notes/pull/140) | 略過幾乎無人聲段落時在逐字稿留下標記 |
+| v2.2.02 | 2026-12-22 | [#138](https://github.com/RichardstGG/lecture-notes/pull/138) | macOS 平台文件對齊正式支援狀態 |
+| v2.2.01 | 2026-12-22 | [#134](https://github.com/RichardstGG/lecture-notes/pull/134) | whisper 提示詞改半形，逗號不再變成「４」「Ｂ」 |
+| v2.2.00 | 2026-12-22 | [#135](https://github.com/RichardstGG/lecture-notes/pull/135) | ai-run 開發工作流移至 rw-ai-workflow 外掛 |
+
+## v2.1：錄音分享、介面分頁與一鍵升級
+
+內網分享套用工作台風格並支援選擇性開放音訊逐句播放，工作台子選單改為獨立分頁並加入可篩選設定檔選單，升級改為三平台統一的 `./upgrade` 與 uv 環境管理。
+
+| 版本 | 合併日期 | PR | 內容 |
+|---|---|---|---|
+| v2.1.10 | 2026-11-09 | [#129](https://github.com/RichardstGG/lecture-notes/pull/129) | 升級文件補充 uv 與 .venv 重建說明 |
+| v2.1.09 | 2026-11-09 | [#128](https://github.com/RichardstGG/lecture-notes/pull/128) | 升級自動修復 .venv，以 uv 與 lockfile 鎖定依賴 |
+| v2.1.08 | 2026-11-09 | [#127](https://github.com/RichardstGG/lecture-notes/pull/127) | 三平台提供 `./upgrade` 一鍵升級入口 |
+| v2.1.07 | 2026-11-09 | [#126](https://github.com/RichardstGG/lecture-notes/pull/126) | 課程與會議設定檔改為可篩選選單，依最近使用排序 |
+| v2.1.06 | 2026-11-09 | [#124](https://github.com/RichardstGG/lecture-notes/pull/124) | 課堂與會議工作台子選單改為獨立分頁 |
+| v2.1.05 | 2026-10-29 | [#121](https://github.com/RichardstGG/lecture-notes/pull/121) | 內網分享可選擇開放音訊並逐句播放 |
+| v2.1.04 | 2026-10-29 | [#120](https://github.com/RichardstGG/lecture-notes/pull/120) | ai-run 改派發子會話處理 issue 並恢復自動審查 |
+| v2.1.03 | 2026-10-29 | [#118](https://github.com/RichardstGG/lecture-notes/pull/118) | 內網分享閱讀頁套用工作台介面風格 |
+| v2.1.02 | 2026-10-29 | [#117](https://github.com/RichardstGG/lecture-notes/pull/117) | 升級 AI 開發工作流，加入 Antigravity 自動審查 |
+| v2.1.01 | 2026-10-29 | [#116](https://github.com/RichardstGG/lecture-notes/pull/116) | macOS 文件補充裝置測試與雙音源錄音限制 |
+| v2.1.00 | 2026-10-29 | [#115](https://github.com/RichardstGG/lecture-notes/pull/115) | 開發流程改為依 issue 執行的 ai-run 工作流 |
+
 ## v2.0：會議紀錄與會議工作台
 
 **V2.0 里程碑**（maintainer 2026-10-20 指定 #113）：會議的錄音、匯入、會後發言者辨識與 Web UI 控制在 Linux、macOS、Windows 完成真機驗收，macOS 與 Windows 改為正式支援。
 
 | 版本 | 合併日期 | PR | 內容 |
 |---|---|---|---|
+| v2.0.01 | 2026-10-20 | [#114](https://github.com/RichardstGG/lecture-notes/pull/114) | 補上 v2.0.00 紀錄，macOS／Windows 改標正式支援 |
 | v2.0.00 | 2026-10-20 | [#113](https://github.com/RichardstGG/lecture-notes/pull/113) | 會議 v1 三平台真機驗收紀錄與安裝說明同步 |
 
 ## v1.9：會議 Web UI 控制
