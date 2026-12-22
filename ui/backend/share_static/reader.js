@@ -7,12 +7,49 @@ let polling = false;
 let generation = 0;
 let etag;
 const audio = $('audio');
+const liveAudio = $('live-audio');
+let liveAvailable = false;
+let liveListening = false;
+let liveAttempt = 0;
 const rendered = new Map();
 let audioAvailable = false;
 let audioVersion = '';
 let audioReload = 0;
 let pendingSentence;
 let stopAt;
+
+function stopLive(interrupted = false) {
+  liveAttempt++;
+  liveListening = false;
+  liveAudio.pause();
+  liveAudio.removeAttribute('src');
+  liveAudio.load();
+  $('live-toggle').setAttribute('aria-pressed', 'false');
+  $('live-toggle').textContent = interrupted ? '重新連線' : '收聽現場';
+  $('live-status').textContent = interrupted ? '現場音訊中斷' : '';
+}
+$('live-toggle').addEventListener('click', () => {
+  if (liveListening) { stopLive(); return; }
+  if (!liveAvailable) return;
+  audio.pause();
+  pendingSentence = undefined;
+  stopAt = undefined;
+  liveListening = true;
+  const attempt = ++liveAttempt;
+  $('live-toggle').setAttribute('aria-pressed', 'true');
+  $('live-toggle').textContent = '停止收聽';
+  $('live-status').textContent = '';
+  liveAudio.src = `/share/v1/audio/live?r=${Date.now()}-${Math.random()}`;
+  void liveAudio.play().catch(() => {
+    if (liveListening && attempt === liveAttempt) stopLive(true);
+  });
+});
+for (const event of ['error', 'ended']) {
+  liveAudio.addEventListener(event, () => {
+    if (liveListening) stopLive(true);
+  });
+}
+audio.addEventListener('play', () => { if (liveListening) stopLive(); });
 
 function resetAudio() {
   audioAvailable = false;
@@ -45,6 +82,7 @@ function startPendingSentence() {
   }
 }
 function playSentence(start, end) {
+  if (liveListening) stopLive();
   audio.pause();
   stopAt = undefined;
   pendingSentence = { start, end };
@@ -131,6 +169,9 @@ function disconnected(error) {
   $('secondary').textContent = '';
   rendered.clear();
   resetAudio();
+  stopLive();
+  liveAvailable = false;
+  $('live-player').hidden = true;
   if ([401, 403, 409, 410].includes(error.status)) {
     joined = false;
     clearTimeout(timer);
@@ -163,6 +204,9 @@ async function poll() {
     const transcript = speakers || data.transcript?.content || '等待內容產生…';
     const secondary = meeting ? '' : data.notes?.content || '等待內容產生…';
     audioVersion = data.version;
+    if (!data.live_audio && liveAvailable) stopLive();
+    liveAvailable = !!data.live_audio;
+    $('live-player').hidden = !liveAvailable;
     if (data.audio && !audioAvailable) {
       audio.src = '/share/v1/audio';
       audioAvailable = true;

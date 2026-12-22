@@ -19,6 +19,12 @@
   <section id="reader" hidden>
     <div class="bar"><p id="version">目前版本</p><button id="leave" class="secondary" type="button">離開分享</button></div>
     <p class="hint">下載為擷取當下的「目前版本」，整理中的內容可能繼續更新。</p>
+    <div id="live-player" hidden>
+      <button id="live-toggle" type="button" aria-pressed="false">收聽現場</button>
+      <p class="hint">現場音訊約延遲數秒</p>
+      <p id="live-status" class="hint" role="status" aria-live="polite"></p>
+      <audio id="live-audio" preload="none" aria-label="現場音訊"></audio>
+    </div>
     <div id="audio-player" hidden>
       <audio id="audio" controls preload="none" src="/share/v1/audio" aria-label="原始錄音"></audio>
       <p id="audio-status" class="hint" role="status" aria-live="polite"></p>

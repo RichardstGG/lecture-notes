@@ -37,6 +37,7 @@ class ShareRoom:
         self.invitation = secrets.token_urlsafe(32)
         self.active = True
         self.visitors = {}
+        self.live_streams = set()
         self.cached = None
         self.cached_at = float('-inf')
         initial = self.snapshot()  # Validate the fixed session before publishing a link.
@@ -104,6 +105,10 @@ class ShareRoom:
         self.require_active()
         return self.sessions.audio_for(self.session_id) if self.share_audio else None
 
+    def live_audio_path(self):
+        self.require_active()
+        return self.sessions.live_audio_for(self.session_id) if self.share_audio else None
+
     def snapshot(self):
         self.require_active()
         now = self.clock()
@@ -129,6 +134,7 @@ class ShareRoom:
             'course': session.get('course'),
             'phase': session.get('phase'),
             'audio': self.audio_path() is not None,
+            'live_audio': session.get('phase') == 'recording' and self.live_audio_path() is not None,
             'transcript': transcript,
             'version': digest,
             'version_label': '目前版本',

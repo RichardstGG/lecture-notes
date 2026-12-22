@@ -262,6 +262,36 @@ class SessionStoreTests(unittest.TestCase):
         with patch.object(self.store, '_summary', side_effect=OSError('private path')):
             self.assertIsNone(self.store.audio_for('lecture'))
 
+    def test_live_audio_requires_recording_phase_and_shared_recording_validation(self):
+        for work_type in ('lecture', 'meeting'):
+            session = self.make_session(work_type)
+            recording = session / 'recording_100000.ogg'
+            status = session / 'status.json'
+            for phase in ('done', 'finishing', 'recording'):
+                status.write_text(json.dumps({'work_type': work_type, 'phase': phase}))
+                self.assertEqual(self.store.live_audio_for(work_type), recording if phase == 'recording' else None)
+            with patch.object(self.store, '_recording_audio', return_value=None) as resolve:
+                self.assertIsNone(self.store.audio_for(work_type))
+                self.assertIsNone(self.store.live_audio_for(work_type))
+                self.assertEqual(resolve.call_count, 2)
+            other = session / 'recording_other.ogg'
+            other.write_bytes(b'ambiguous')
+            self.assertIsNone(self.store.live_audio_for(work_type))
+            other.unlink()
+            recording.unlink()
+            self.assertIsNone(self.store.live_audio_for(work_type))
+            recording.mkdir()
+            self.assertIsNone(self.store.live_audio_for(work_type))
+            recording.rmdir()
+            recording.symlink_to(session / 'transcript.md')
+            self.assertIsNone(self.store.live_audio_for(work_type))
+            (self.output / f'linked-{work_type}').symlink_to(session, target_is_directory=True)
+            self.assertIsNone(self.store.live_audio_for(f'linked-{work_type}'))
+        for session_id in ('../outside', 'missing'):
+            self.assertIsNone(self.store.live_audio_for(session_id))
+        with patch.object(self.store, '_summary', side_effect=OSError('private path')):
+            self.assertIsNone(self.store.live_audio_for('lecture'))
+
     def test_get_survives_atomic_write_churn(self):
         session = self.make_session()
         finished = threading.Event()

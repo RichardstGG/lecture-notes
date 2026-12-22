@@ -45,6 +45,8 @@ input:focus-visible, button:focus-visible, .download:focus-visible { outline: 3p
 .download { padding: 6px 12px; font-size: 13px; max-width: 100%; overflow-wrap: anywhere; }
 #transcript-hint { margin: 12px 16px 0; }
 #audio-player { margin: 12px 0; }
+#live-player { margin: 12px 0; }
+#live-player .hint { margin: 4px 0; }
 #audio { width: 100%; }
 #audio-status { margin: 4px 0; }
 .sentence-play { padding: 1px 7px; margin-right: 8px; font-size: 13px; vertical-align: baseline; }

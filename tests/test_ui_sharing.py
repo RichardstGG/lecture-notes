@@ -21,6 +21,51 @@ from ui.backend.sharing import MAX_VISITORS, ShareError, ShareRoom
 from ui.backend.share_network import sharing_network, _ip_json
 
 
+def ogg_page(body, sequence, flags=0):
+    segments = bytes([255] * (len(body) // 255) + [len(body) % 255])
+    return (b'OggS' + bytes([0, flags]) + (sequence * 48000).to_bytes(8, 'little')
+            + b'live' + sequence.to_bytes(4, 'little') + bytes(4)
+            + bytes([len(segments)]) + segments + body)
+
+
+class ASGILiveStream:
+    """Observe incremental ASGI bodies/disconnects without a real socket or buffering client."""
+
+    def __init__(self, app, credential, headers=()):
+        self.app = app
+        self.incoming, self.outgoing = asyncio.Queue(), asyncio.Queue()
+        self.incoming.put_nowait({'type': 'http.request', 'body': b'', 'more_body': False})
+        self.scope = {
+            'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.3'},
+            'http_version': '1.1', 'scheme': 'http', 'method': 'GET',
+            'path': '/share/v1/audio/live', 'raw_path': b'/share/v1/audio/live',
+            'query_string': b'r=uncached', 'root_path': '',
+            'headers': [(b'host', b'192.168.1.2:8766'),
+                        (b'cookie', f'{COOKIE}={credential}'.encode()), *headers],
+            'client': ('192.168.1.3', 1234), 'server': ('192.168.1.2', 8766),
+        }
+
+    async def send(self, message):
+        self.outgoing.put_nowait(message)
+
+    async def message(self):
+        return await asyncio.wait_for(self.outgoing.get(), 2)
+
+    async def __aenter__(self):
+        self.task = asyncio.create_task(self.app(self.scope, self.incoming.get, self.send))
+        self.start = await self.message()
+        return self
+
+    async def __aexit__(self, *_exc):
+        self.incoming.put_nowait({'type': 'http.disconnect'})
+        await asyncio.wait_for(self.task, 2)
+
+    async def body(self):
+        message = await self.message()
+        assert message['type'] == 'http.response.body'
+        return message['body']
+
+
 class SharingTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -76,6 +121,7 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers['cache-control'], 'no-store')
         self.assertIn("media-src 'self'", response.headers['content-security-policy'])
         self.assertFalse(response.json()['audio'])
+        self.assertFalse(response.json()['live_audio'])
         for target in ('transcript', 'notes'):
             response = await client.get(f'/share/v1/download/{target}')
             self.assertEqual(response.status_code, 200)
@@ -94,6 +140,215 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
     def enable_audio(self):
         self.room = ShareRoom(self.store, 'course/first', clock=lambda: self.now, share_audio=True)
         self.app = create_share_app(self.room, '192.168.1.2:8766')
+
+    def live_recording(self, count=6):
+        headers = [ogg_page(b'OpusHead' + bytes(11), 0, 2),
+                   ogg_page(b'OpusTags' + b'tags' * 100, 1)]
+        pages = [ogg_page(bytes([index]) * 4000, index + 2) for index in range(count)]
+        recording = self.path / 'recording_private.ogg'
+        recording.write_bytes(b''.join(headers + pages))
+        self.enable_audio()
+        self.app = create_share_app(self.room, '192.168.1.2:8766', live_poll_seconds=0.01)
+        credential = self.room.join(self.room.invitation, '小明')
+        return recording, headers, pages, credential
+
+    async def test_live_audio_authorization_and_unavailable_recordings(self):
+        client = self.client()
+        response = await client.get('/share/v1/audio/live')
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.json()['error']['code'], 'join_required')
+        await self.join(client)
+        self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+        self.enable_audio()
+        client = self.client()
+        await self.join(client)
+        self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+        recording = self.path / 'recording_private.ogg'
+        recording.write_bytes(ogg_page(b'OpusHead', 0) + ogg_page(b'OpusTags', 1))
+        for phase in ('finishing', 'done', 'failed'):
+            self.set_phase(phase)
+            self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+        self.set_phase('recording')
+        other = self.path / 'recording_other.ogg'
+        other.write_bytes(b'other')
+        self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+        other.unlink()
+        recording.unlink()
+        recording.symlink_to(self.path / 'transcript.md')
+        response = await client.get('/share/v1/audio/live')
+        self.assertEqual(response.status_code, 404)
+        for private in (str(self.path), recording.name, 'course/first'):
+            self.assertNotIn(private, response.text + str(response.headers))
+        recording.unlink()
+        for content in (b'not ogg', ogg_page(b'OpusHead', 0),
+                        ogg_page(b'OpusHead', 0) + ogg_page(b'wrong', 1)):
+            recording.write_bytes(content)
+            self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+            self.assertEqual(self.room.live_streams, set())
+
+    async def test_live_headers_tail_boundary_and_complete_appended_pages(self):
+        recording, headers, pages, credential = self.live_recording()
+        async with ASGILiveStream(self.app, credential, [(b'range', b'bytes=0-9')]) as stream:
+            self.assertEqual(stream.start['status'], 200)
+            response_headers = dict(stream.start['headers'])
+            self.assertEqual(response_headers[b'content-type'], b'audio/ogg')
+            self.assertEqual(response_headers[b'cache-control'], b'no-store')
+            for name in (b'content-length', b'content-range', b'accept-ranges', b'content-disposition'):
+                self.assertNotIn(name, response_headers)
+            for private in (str(self.path), recording.name, 'course/first'):
+                self.assertNotIn(private, str(response_headers))
+            self.assertEqual(await stream.body(), headers[0])
+            self.assertEqual(await stream.body(), headers[1])
+            # Three seconds by byte rate lands within page 3; start at the next boundary.
+            self.assertEqual(await stream.body(), pages[4])
+            self.assertEqual(await stream.body(), pages[5])
+            appended = ogg_page(b'new audio' * 500, 8)
+            previous = 0
+            for cut in (10, 29, len(appended) - 1):
+                with recording.open('ab') as output:
+                    output.write(appended[previous:cut])
+                previous = cut
+                await asyncio.sleep(0.04)
+                self.assertTrue(stream.outgoing.empty(), 'partial page must stay on disk')
+            with recording.open('ab') as output:
+                output.write(appended[-1:])
+            self.assertEqual(await stream.body(), appended)
+        self.assertEqual(self.room.live_streams, set())
+
+    async def test_live_short_recording_does_not_repeat_headers(self):
+        _recording, headers, pages, credential = self.live_recording(count=1)
+        async with ASGILiveStream(self.app, credential) as stream:
+            self.assertEqual([await stream.body() for _ in range(3)], headers + pages)
+            await asyncio.sleep(0.04)
+            self.assertTrue(stream.outgoing.empty())
+
+    async def test_live_meeting_waits_for_its_first_page_and_split_capture_pattern(self):
+        (self.path / 'status.json').write_text('{"work_type":"meeting","phase":"recording"}')
+        recording, headers, _pages, credential = self.live_recording(count=0)
+        async with ASGILiveStream(self.app, credential) as stream:
+            self.assertEqual([await stream.body() for _ in range(2)], headers)
+            page = ogg_page(b'meeting audio', 2)
+            previous = 0
+            for end in (2, 10, len(page)):
+                with recording.open('ab') as output:
+                    output.write(page[previous:end])
+                previous = end
+                if end < len(page):
+                    await asyncio.sleep(0.04)
+                    self.assertTrue(stream.outgoing.empty())
+            self.assertEqual(await stream.body(), page)
+
+    async def test_live_stops_on_lifecycle_revocation_and_file_changes(self):
+        for reason in ('phase', 'close', 'leave', 'expire', 'revoke', 'remove', 'replace', 'symlink', 'truncate', 'opt_out'):
+            with self.subTest(reason=reason):
+                recording, headers, pages, credential = self.live_recording(count=1)
+                async with ASGILiveStream(self.app, credential) as stream:
+                    self.assertEqual([await stream.body() for _ in range(3)], headers + pages)
+                    if reason == 'phase':
+                        self.set_phase('finishing')
+                        client = self.client()
+                        client.cookies.set(COOKIE, credential)
+                        self.assertEqual((await client.get('/share/v1/audio/live')).status_code, 404)
+                    elif reason == 'close':
+                        self.room.close()
+                    elif reason == 'leave':
+                        self.room.leave(credential)
+                    elif reason == 'expire':
+                        self.now += 31
+                    elif reason == 'revoke':
+                        del self.room.visitors[credential]
+                    elif reason == 'remove':
+                        recording.unlink()
+                    elif reason == 'replace':
+                        replacement = self.path / 'replacement.ogg'
+                        replacement.write_bytes(recording.read_bytes())
+                        replacement.replace(recording)
+                    elif reason == 'symlink':
+                        recording.unlink()
+                        recording.symlink_to(self.path / 'transcript.md')
+                    elif reason == 'truncate':
+                        recording.write_bytes(b'')
+                    else:
+                        self.room.share_audio = False
+                    await asyncio.wait_for(stream.task, 1)
+                    self.assertEqual(self.room.live_streams, set())
+                recording.unlink(missing_ok=True)
+                self.set_phase('recording')
+
+    async def test_live_idle_timeout_uses_injected_clock_and_new_bytes_reset_it(self):
+        recording, headers, pages, credential = self.live_recording(count=1)
+        clock = [0.0]
+        app = create_share_app(self.room, '192.168.1.2:8766', live_poll_seconds=0.01,
+                               live_idle_seconds=30, live_clock=lambda: clock[0])
+        async with ASGILiveStream(app, credential) as stream:
+            self.assertEqual([await stream.body() for _ in range(3)], headers + pages)
+            clock[0] = 29
+            new = ogg_page(b'next', 3)
+            with recording.open('ab') as output:
+                output.write(new)
+            self.assertEqual(await stream.body(), new)
+            clock[0] = 58
+            await asyncio.sleep(0.04)
+            self.assertFalse(stream.task.done())
+            clock[0] = 59
+            await asyncio.wait_for(stream.task, 1)
+        self.assertEqual(self.room.live_streams, set())
+
+    async def test_live_one_stream_per_visitor_and_disconnect_releases_file_and_slot(self):
+        _recording, headers, pages, credential = self.live_recording(count=1)
+        from ui.backend.share_app import _open_live_audio
+        opened = []
+
+        def open_audio(path):
+            result = _open_live_audio(path)
+            opened.append(result[0])
+            return result
+
+        with patch('ui.backend.share_app._open_live_audio', side_effect=open_audio):
+            async with ASGILiveStream(self.app, credential) as stream:
+                self.assertEqual([await stream.body() for _ in range(3)], headers + pages)
+                client = self.client()
+                client.cookies.set(COOKIE, credential)
+                response = await client.get('/share/v1/audio/live')
+                self.assertEqual(response.status_code, 409)
+                self.assertEqual(response.json()['error']['code'], 'live_audio_busy')
+                # Another visitor has an independent slot.
+                other = self.room.join(self.room.invitation, '另一位')
+                second = ASGILiveStream(self.app, other)
+                second.scope['asgi']['spec_version'] = '2.4'
+                async with second:
+                    self.assertEqual(second.start['status'], 200)
+                self.assertFalse(opened[0].closed)
+            self.assertTrue(all(file.closed for file in opened))
+            self.assertEqual(self.room.live_streams, set())
+            async with ASGILiveStream(self.app, credential) as retry:
+                self.assertEqual(retry.start['status'], 200)
+
+    async def test_snapshot_live_audio_and_etag_follow_recording_availability(self):
+        self.enable_audio()
+        client = self.client()
+        await self.join(client)
+        before = await client.get('/share/v1/snapshot')
+        self.assertFalse(before.json()['live_audio'])
+        recording = self.path / 'recording_one.ogg'
+        recording.write_bytes(b'audio')
+        self.now += 2
+        available = await client.get('/share/v1/snapshot', headers={'If-None-Match': before.headers['etag']})
+        self.assertEqual(available.status_code, 200)
+        self.assertTrue(available.json()['live_audio'])
+        self.assertEqual(before.json()['version'], available.json()['version'])
+        self.set_phase('finishing')
+        self.now += 2
+        finishing = await client.get('/share/v1/snapshot', headers={'If-None-Match': available.headers['etag']})
+        self.assertEqual(finishing.status_code, 200)
+        self.assertFalse(finishing.json()['live_audio'])
+        self.assertTrue(finishing.json()['audio'])
+        # Keep phase/audio/version fixed: live availability alone must change the ETag.
+        cached = self.room.cached
+        self.room.cached = {**cached, 'live_audio': True}
+        changed = await client.get('/share/v1/snapshot', headers={'If-None-Match': finishing.headers['etag']})
+        self.assertEqual(changed.status_code, 200)
+        self.assertNotEqual(finishing.headers['etag'], changed.headers['etag'])
 
     async def test_audio_requires_cookie_and_explicit_opt_in(self):
         recording = self.path / 'recording_private.ogg'
