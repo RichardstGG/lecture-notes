@@ -185,6 +185,7 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
                         path=recording.name, size_bytes=len(content), sha256=hashlib.sha256(content).hexdigest(),
                         duration_seconds=10, requested_speakers=2, created_at='2026-10-29T00:00:00Z')
         (self.path / 'source.json').write_text(json.dumps(metadata), encoding='utf-8')
+        (self.path / 'recording_live.ogg').write_bytes(b'not the saved source')
         self.enable_audio()
         client = self.client()
         await self.join(client)
@@ -202,6 +203,57 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
         recording.unlink()
         recording.symlink_to(self.root / 'second' / 'notes.md')
         self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+
+    async def test_live_meeting_audio_requires_opt_in_and_one_regular_recording(self):
+        (self.path / 'status.json').write_text('{"work_type":"meeting"}', encoding='utf-8')
+        recording = self.path / 'recording_live.ogg'
+        content = b'live meeting audio' * 100
+        recording.write_bytes(content)
+        client = self.client()
+        await self.join(client)
+        self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+        self.assertFalse((await client.get('/share/v1/snapshot')).json()['audio'])
+        self.enable_audio()
+        client = self.client()
+        await self.join(client)
+        self.assertTrue((await client.get('/share/v1/snapshot')).json()['audio'])
+        response = await client.get('/share/v1/audio')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, content)
+        self.assertEqual(response.headers['content-type'], 'audio/ogg')
+        response = await client.get('/share/v1/audio', headers={'Range': 'bytes=0-99'})
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.content, content[:100])
+        other = self.path / 'recording_other.ogg'
+        other.write_bytes(b'ambiguous audio')
+        self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+        other.unlink()
+        recording.unlink()
+        self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+        recording.mkdir()
+        self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+        recording.rmdir()
+        for target in (self.root / 'second' / 'notes.md', self.path / 'transcript.md'):
+            with self.subTest(target=target.name):
+                recording.symlink_to(target)
+                self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+                recording.unlink()
+        recording.write_bytes(content)
+        # Publication briefly has no valid source, then recovers without rejoining.
+        source = self.path / 'source_audio.ogg'
+        recording.rename(source)
+        self.assertEqual((await client.get('/share/v1/audio')).status_code, 404)
+        self.now += 2
+        self.assertFalse((await client.get('/share/v1/snapshot')).json()['audio'])
+        metadata = dict(schema_version=1, kind='recording', original_name=source.name,
+                        path=source.name, size_bytes=len(content), sha256=hashlib.sha256(content).hexdigest(),
+                        duration_seconds=10, requested_speakers=2, created_at='2026-10-29T00:00:00Z')
+        (self.path / 'source.json').write_text(json.dumps(metadata), encoding='utf-8')
+        self.now += 2
+        self.assertTrue((await client.get('/share/v1/snapshot')).json()['audio'])
+        response = await client.get('/share/v1/audio')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, content)
 
     async def test_open_audio_option_is_strict_and_defaults_to_false(self):
         runtime = ShareRuntime(self.store)

@@ -73,20 +73,28 @@ audio.addEventListener('timeupdate', () => {
     stopAt = undefined;
   }
 });
-function sentenceTime(line) {
+function sentenceTiming(line) {
+  const seconds = (time) => time.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+  const range = /^\[(\d{2,}:[0-5]\d:[0-5]\d\.\d{3})–(\d{2,}:[0-5]\d:[0-5]\d\.\d{3})\]\s+S\d{2,}:\s/.exec(line);
+  if (range) {
+    const start = seconds(range[1]);
+    const end = seconds(range[2]);
+    return end > start ? { start, end, label: range[1] } : undefined;
+  }
   const match = /^`(\d{2,}):([0-5]\d):([0-5]\d)`(?:\s|$)/.exec(line);
-  return match ? Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]) : undefined;
+  return match ? { start: Number(match[1]) * 3600 + Number(match[2]) * 60 + Number(match[3]),
+    label: `${match[1]}:${match[2]}:${match[3]}` } : undefined;
 }
 function renderDocument(id, content, playable) {
   const previous = rendered.get(id);
   if (previous?.content === content && previous.playable === playable) return;
   const lines = content.split('\n');
-  const times = lines.map(sentenceTime);
+  const times = lines.map(sentenceTiming);
   const ends = [];
   let next;
   for (let index = lines.length - 1; index >= 0; index--) {
-    ends[index] = next;
-    if (times[index] !== undefined) next = times[index];
+    ends[index] = times[index]?.end ?? next;
+    if (times[index] !== undefined) next = times[index].start;
   }
   const fragment = document.createDocumentFragment();
   lines.forEach((line, index) => {
@@ -95,8 +103,8 @@ function renderDocument(id, content, playable) {
       button.type = 'button';
       button.className = 'sentence-play';
       button.textContent = '▶';
-      button.setAttribute('aria-label', `播放 ${line.slice(1, line.indexOf('`', 1))} 這一句`);
-      button.addEventListener('click', () => playSentence(times[index], ends[index]));
+      button.setAttribute('aria-label', `播放 ${times[index].label} 這一句`);
+      button.addEventListener('click', () => playSentence(times[index].start, ends[index]));
       fragment.append(button);
     }
     fragment.append(document.createTextNode(line + (index < lines.length - 1 ? '\n' : '')));
@@ -145,14 +153,15 @@ async function poll() {
     const meeting = data.work_type === 'meeting';
     document.body.classList.toggle('meeting', meeting);
     $('course').textContent = data.course || (meeting ? '會議逐字稿' : '課堂逐字稿與筆記');
-    $('transcript-heading').textContent = meeting ? '原逐字稿' : '即時逐字稿';
-    $('secondary-heading').textContent = meeting ? '帶發言者逐字稿' : '課堂筆記';
-    $('secondary-download').href = meeting ? '/share/v1/download/speaker-transcript' : '/share/v1/download/notes';
-    $('secondary-download').textContent = meeting ? '下載帶發言者逐字稿（目前版本）' : '下載筆記（目前版本）';
+    const speakers = meeting && data.speaker_transcript?.content;
+    $('transcript-heading').textContent = speakers ? '帶發言者逐字稿' : '即時逐字稿';
+    $('transcript-hint').hidden = !meeting || !!speakers;
+    $('speaker-download').hidden = !speakers;
+    $('secondary-document').hidden = meeting;
     $('version').textContent = `目前版本 · ${new Date(data.captured_at).toLocaleString()}`;
     $('status').textContent = '已連線 · 唯讀分享';
-    const raw = data.transcript?.content || '等待內容產生…';
-    const secondary = (meeting ? data.speaker_transcript : data.notes)?.content || '等待內容產生…';
+    const transcript = speakers || data.transcript?.content || '等待內容產生…';
+    const secondary = meeting ? '' : data.notes?.content || '等待內容產生…';
     audioVersion = data.version;
     if (data.audio && !audioAvailable) {
       audio.src = '/share/v1/audio';
@@ -161,8 +170,8 @@ async function poll() {
     } else if (!data.audio && audioAvailable) {
       resetAudio();
     }
-    renderDocument('transcript', raw, audioAvailable);
-    renderDocument('secondary', secondary, audioAvailable && meeting);
+    renderDocument('transcript', transcript, audioAvailable);
+    renderDocument('secondary', secondary, false);
   } catch (error) {
     if (current === generation) disconnected(error);
   } finally {
