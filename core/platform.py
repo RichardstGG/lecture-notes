@@ -798,6 +798,41 @@ func header(rate: Double, channels: UInt64, bits: UInt64, codec: String) -> Data
         + element(0x1549A966, info) + element(0x1654AE6B, element(0xAE, track))
 }
 
+// 固定 output 格式，避免裝置切換時把不同的 PCM 寫進同一 Matroska 軌道。
+func pcmKey(_ f: AudioStreamBasicDescription) -> String {
+    return "\(f.mSampleRate)/\(f.mChannelsPerFrame)/\(f.mBitsPerChannel)/\(f.mFormatFlags & kAudioFormatFlagIsFloat != 0)"
+}
+func deviceFormat(_ device: AVCaptureDevice) -> String {
+    let desc = device.activeFormat.formatDescription
+    guard let f = CMAudioFormatDescriptionGetStreamBasicDescription(desc) else {
+        return "unavailable/\(CMFormatDescriptionGetMediaSubType(desc))"
+    }
+    // ASBD 也包含 layout/format flags；不能只比對取樣率。
+    return pcmKey(f.pointee) + "/\(f.pointee.mFormatID)/\(f.pointee.mFormatFlags)"
+}
+func pcmSettings(_ format: AudioStreamBasicDescription?) -> [String: Any] {
+    var rate = 48000.0
+    var channels: UInt32 = 1
+    var bits: UInt32 = 16
+    var float = false
+    if let f = format {
+        let isFloat = f.mFormatFlags & kAudioFormatFlagIsFloat != 0
+        if f.mFormatID == kAudioFormatLinearPCM && f.mSampleRate.isFinite && f.mSampleRate > 0
+            && f.mChannelsPerFrame > 0
+            && ((isFloat && f.mBitsPerChannel == 32)
+                || (!isFloat && f.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0
+                    && [16,24,32].contains(f.mBitsPerChannel))) {
+            rate = f.mSampleRate; channels = f.mChannelsPerFrame
+            bits = f.mBitsPerChannel; float = isFloat
+        }
+    }
+    // 無可用的 activeFormat ASBD 時，選常見且 transport 支援的 48 kHz mono signed 16-bit。
+    return [AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate,
+        AVNumberOfChannelsKey: Int(channels), AVLinearPCMBitDepthKey: Int(bits),
+        AVLinearPCMIsFloatKey: float, AVLinearPCMIsNonInterleaved: false,
+        AVLinearPCMIsBigEndianKey: false]
+}
+
 final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     let writer = DispatchQueue(label: "lec-native-writer")
     let lock = NSLock()
@@ -811,12 +846,33 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
     var callbacks = 0
     var received = false
     var formatKey: String? = nil
+    var formatChange: [String: Any]? = nil  // 實際 output 改變：排空停止的退路。
+    var deviceFormatKey: String? = nil
+    var deviceChanges: [[String: Any]] = []
+    var device: AVCaptureDevice? = nil
+    // 與 receive 同在 callback queue；主迴圈也在此 queue 比對，涵蓋暫無 callback 的切換。
+    func observeDeviceFormat(_ key: String) {
+        defer { deviceFormatKey = key }
+        guard let old = deviceFormatKey, old != key, !changedFormat() else { return }
+        let at = max(0, lastEnd - (firstPTS ?? lastEnd))
+        deviceChanges.append(["from": old, "to": key, "at_seconds": at,
+            "recorded_until_seconds": at, "source": "device", "outcome": "unconfirmed"])
+    }
     func failure(_ text: String) { lock.lock(); if problem == nil { problem = text }; lock.unlock() }
     func error() -> String? { lock.lock(); defer { lock.unlock() }; return problem }
     func hasAudio() -> Bool { lock.lock(); defer { lock.unlock() }; return received }
+    func changedFormat() -> Bool { lock.lock(); defer { lock.unlock() }; return formatChange != nil }
     func finishWriting() {
-        // 錯誤時不等待已塞住的 writer；程序退出會關閉 pipe，讓上游失敗可被觀察。
-        if error() == nil { writer.sync {} }
+        // 格式切換不是 writer 故障：先排空舊格式，再讓 EOF 正常封裝已錄部分。
+        // 消費端若塞住仍須能退出，不能把可恢復停止變成無限等待。
+        if error() == nil && changedFormat() {
+            let drained = DispatchSemaphore(value: 0)
+            writer.async { drained.signal() }
+            if drained.wait(timeout: .now() + 5) == .timedOut {
+                failure("PCM writer drain timed out after format change")
+            }
+        } else if error() == nil { writer.sync {} }
+        // 其他錯誤時不等待已塞住的 writer。
     }
     func enqueue(_ data: Data) {
         lock.lock()
@@ -830,23 +886,41 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         }
     }
     func captureOutput(_ output: AVCaptureOutput, didOutput sample: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard error() == nil else { return }
+        if let device = device { observeDeviceFormat(deviceFormat(device)) }
+        receive(sample)
+    }
+    func receive(_ sample: CMSampleBuffer) {
+        guard error() == nil && !changedFormat() else { return }
         guard let desc = CMSampleBufferGetFormatDescription(sample),
               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc),
               let block = CMSampleBufferGetDataBuffer(sample) else { failure("missing PCM format or data"); return }
         let f = asbd.pointee
-        guard f.mFormatID == kAudioFormatLinearPCM,
-              f.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { failure("unsupported PCM layout"); return }
         let float = f.mFormatFlags & kAudioFormatFlagIsFloat != 0
-        guard (float && f.mBitsPerChannel == 32) || (!float && f.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && [16,24,32].contains(f.mBitsPerChannel)) else {
-            failure("unsupported PCM sample representation"); return
-        }
         let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
         let count = CMSampleBufferGetNumSamples(sample)
         guard pts.isFinite, f.mSampleRate > 0, count > 0 else { failure("invalid PCM timestamp"); return }
+        let key = pcmKey(f)
+        if let old = formatKey, old != key || f.mFormatID != kAudioFormatLinearPCM
+            || f.mFormatFlags & kAudioFormatFlagIsBigEndian != 0
+            || (!float && f.mFormatFlags & kAudioFormatFlagIsSignedInteger == 0) {
+            // Apple 不保證 output 轉換一定成功；禁止把新格式誤寫入舊軌道。
+            var change: [String: Any] = ["from": old, "to": key, "source": "output"]
+            if deviceChanges.last?["outcome"] as? String == "unconfirmed" {
+                change = deviceChanges.removeLast()
+            }
+            change["outcome"] = "stopped"
+            change["output_from"] = old; change["output_to"] = key
+            change["at_seconds"] = max(0, pts - firstPTS!)
+            change["recorded_until_seconds"] = lastEnd - firstPTS!
+            lock.lock(); formatChange = change; lock.unlock()
+            return
+        }
+        guard f.mFormatID == kAudioFormatLinearPCM,
+              f.mFormatFlags & kAudioFormatFlagIsBigEndian == 0 else { failure("unsupported PCM layout"); return }
+        guard (float && f.mBitsPerChannel == 32) || (!float && f.mFormatFlags & kAudioFormatFlagIsSignedInteger != 0 && [16,24,32].contains(f.mBitsPerChannel)) else {
+            failure("unsupported PCM sample representation"); return
+        }
         let duration = Double(count) / f.mSampleRate
-        let key = "\(f.mSampleRate)/\(f.mChannelsPerFrame)/\(f.mBitsPerChannel)/\(float)"
-        if let old = formatKey, old != key { failure("PCM format changed during recording"); return }
         formatKey = key
         if firstPTS == nil {
             firstPTS = pts
@@ -869,6 +943,14 @@ final class Receiver: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         let blockPayload = Data([0x81,0,0,0x80]) + data
         enqueue(element(0x1F43B675, uint(0xE7, UInt64(tick.rounded())) + element(0xA3, blockPayload)))
         lastEnd = pts + duration; audioSeconds += duration; callbacks += 1
+        if error() == nil {
+            for i in deviceChanges.indices where deviceChanges[i]["outcome"] as? String == "unconfirmed" {
+                deviceChanges[i]["outcome"] = "converted"
+                deviceChanges[i]["output_format"] = key
+                deviceChanges[i]["at_seconds"] = max(0, pts - firstPTS!)
+                deviceChanges[i]["recorded_until_seconds"] = lastEnd - firstPTS!
+            }
+        }
         lock.lock(); received = true; lock.unlock()
     }
 }
@@ -894,6 +976,10 @@ guard session.canAddInput(input) else { fatalError("input unavailable") }
 session.addInput(input)
 let output = AVCaptureAudioDataOutput()
 let receiver = Receiver()
+receiver.device = device
+receiver.observeDeviceFormat(deviceFormat(device))
+output.audioSettings = pcmSettings(CMAudioFormatDescriptionGetStreamBasicDescription(
+    device.activeFormat.formatDescription)?.pointee)
 let queue = DispatchQueue(label: "lec-native-callback")
 output.setSampleBufferDelegate(receiver, queue: queue)
 guard session.canAddOutput(output) else { fatalError("output unavailable") }
@@ -913,15 +999,25 @@ parentWatch.resume()
 session.startRunning()
 let start = ProcessInfo.processInfo.systemUptime
 let limit = Double.infinity
-while !stopping && receiver.error() == nil && ProcessInfo.processInfo.systemUptime - start < limit {
+while !stopping && receiver.error() == nil && !receiver.changedFormat() && ProcessInfo.processInfo.systemUptime - start < limit {
     if ProcessInfo.processInfo.systemUptime - start > 30 && !receiver.hasAudio() {
         receiver.failure("no PCM received within 30 seconds")
     }
+    queue.sync { receiver.observeDeviceFormat(deviceFormat(device)) }
     RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.01))
 }
 session.stopRunning()
 queue.sync {}
 receiver.finishWriting()
+let drained = receiver.error() == nil
+for var change in receiver.deviceChanges + (receiver.formatChange.map { [$0] } ?? []) {
+    change["drained"] = drained
+    let json = try JSONSerialization.data(withJSONObject: change, options: [.sortedKeys])
+    FileHandle.standardError.write(Data("native capture format change: ".utf8) + json + Data("\n".utf8))
+}
+if receiver.changedFormat() {
+    receiver.failure("PCM output format changed during recording; stopped after draining previous format; restart recording")
+}
 let report: [String: Any] = ["audio_seconds": receiver.audioSeconds,
     "pts_span_seconds": receiver.lastEnd - (receiver.firstPTS ?? receiver.lastEnd),
     "callbacks": receiver.callbacks, "gap_count": receiver.gaps, "lost_seconds": receiver.lostSeconds,
@@ -947,6 +1043,7 @@ class MacOSCaptureProcess:
         self.cache, self.diagnostics = cache, diagnostics
         self.capture_problem = problem
         self.capture_report = None
+        self.capture_format_changes = []
         self.stdout = proc.stdout if proc else io.BytesIO()
         self.pid = proc.pid if proc else None
         self.returncode = None
@@ -989,6 +1086,26 @@ class MacOSCaptureProcess:
                     self.diagnostics.seek(0, io.SEEK_END)
                     self.diagnostics.seek(max(0, self.diagnostics.tell() - 65536))
                     detail = self.diagnostics.read().decode("utf-8", "replace").strip()
+                    self.diagnostics.seek(0)
+                    for raw_line in self.diagnostics:
+                        line = raw_line.decode("utf-8", "replace").strip()
+                        if not line.startswith("native capture format change: "):
+                            continue
+                        try:
+                            change = json.loads(line.removeprefix("native capture format change: "))
+                            if (isinstance(change, dict)
+                                    and all(isinstance(change.get(k), str) and change[k]
+                                            for k in ("from", "to"))
+                                    and change.get("outcome") in ("converted", "stopped", "unconfirmed")
+                                    and (change["outcome"] != "converted"
+                                         or isinstance(change.get("output_format"), str) and change["output_format"])
+                                    and type(change.get("drained")) is bool
+                                    and all(type(change.get(k)) in (int, float)
+                                            and math.isfinite(change[k]) and change[k] >= 0
+                                            for k in ("at_seconds", "recorded_until_seconds"))):
+                                self.capture_format_changes.append(change)
+                        except (ValueError, TypeError, OverflowError):
+                            pass
                     lines = [line.removeprefix("native capture: ") for line in detail.splitlines()
                              if line.startswith("native capture: ")]
                     report = json.loads(lines[-1]) if lines else None
@@ -1018,6 +1135,11 @@ def native_capture_problem(proc):
 def native_capture_report(proc):
     """只有原生 wrapper 提供報告，普通 Popen／mock 不新增行為。"""
     return proc.capture_report if isinstance(proc, MacOSCaptureProcess) else None
+
+
+def native_capture_format_changes(proc):
+    """包含成功轉換與退路停止；不增加 status/run 或轉錄結果欄位。"""
+    return proc.capture_format_changes if isinstance(proc, MacOSCaptureProcess) else []
 
 
 def _compile_macos_capture(compiler, work):
