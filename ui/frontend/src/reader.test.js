@@ -11,8 +11,13 @@ const response = (data, status = 200) => new Response(JSON.stringify(data), { st
 async function flush() { for (let i = 0; i < 15; i++) await Promise.resolve(); }
 
 describe("independent reader", () => {
-  beforeEach(() => { vi.useFakeTimers(); document.body.innerHTML = html; });
-  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); document.body.innerHTML = ""; });
+  beforeEach(() => {
+    vi.useFakeTimers(); document.body.innerHTML = html;
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  });
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.innerHTML = ""; });
   it("requires joining, renders safe text, updates and clears revoked content", async () => {
     const fetch = vi.fn().mockResolvedValueOnce(response({ error: { message: "請加入" } }, 401));
     vi.stubGlobal("fetch", fetch);
@@ -28,6 +33,11 @@ describe("independent reader", () => {
     expect(document.getElementById("transcript").textContent).toBe(snapshot.transcript.content);
     expect(document.querySelector("img")).toBeNull();
     expect(document.getElementById("reader").hidden).toBe(false);
+    expect(document.body.classList.contains("meeting")).toBe(false);
+    expect(document.querySelectorAll(".documents > section:not([hidden])")).toHaveLength(2);
+    expect(document.getElementById("secondary-heading").textContent).toBe("課堂筆記");
+    expect(document.getElementById("secondary-download").getAttribute("href")).toBe("/share/v1/download/notes");
+    expect(document.getElementById("speaker-download").hidden).toBe(true);
     fetch.mockResolvedValueOnce(response({ ...snapshot, notes: { content: "更新筆記" } }));
     await vi.advanceTimersByTimeAsync(2000);
     expect(document.getElementById("secondary").textContent).toBe("更新筆記");
@@ -53,17 +63,121 @@ describe("independent reader", () => {
     expect(document.getElementById("status").textContent).toBe("已離開分享。");
     expect(vi.getTimerCount()).toBe(0);
   });
-  it("renders a meeting's raw and speaker transcripts without a notes download", async () => {
-    const fetch = vi.fn().mockResolvedValueOnce(response({
+  it("switches a meeting's single document to speakers without interrupting playback", async () => {
+    const meeting = {
       ...snapshot, work_type: "meeting", course: "設計會議", notes: undefined,
-      speaker_transcript: { content: "[00:00:01.000] S01: 大家好" },
-    }));
+      audio: true, version: "raw", transcript: { content: "`00:00:01` 大家好" },
+      speaker_transcript: { content: "" },
+    };
+    const fetch = vi.fn().mockImplementation(() => Promise.resolve(response(meeting)));
     vi.stubGlobal("fetch", fetch);
+    const audio = document.getElementById("audio");
+    Object.defineProperty(audio, "readyState", { configurable: true, value: 1 });
     new Function(script)();
     await flush();
-    expect(document.getElementById("secondary-heading").textContent).toBe("帶發言者逐字稿");
-    expect(document.getElementById("secondary").textContent).toContain("S01");
-    expect(document.getElementById("secondary-download").getAttribute("href")).toBe("/share/v1/download/speaker-transcript");
-    expect(document.body.textContent).not.toContain("課堂筆記");
+    const documentNode = document.getElementById("transcript");
+    expect(document.body.classList.contains("meeting")).toBe(true);
+    expect(document.querySelectorAll(".documents > section:not([hidden])")).toHaveLength(1);
+    expect(document.getElementById("transcript-heading").textContent).toBe("即時逐字稿");
+    expect(document.getElementById("transcript-hint").hidden).toBe(false);
+    expect(document.getElementById("transcript-hint").textContent).toBe("會後辨識完成後，這裡會自動換成帶發言者逐字稿。");
+    expect(document.getElementById("speaker-download").hidden).toBe(true);
+    const firstButton = documentNode.querySelector("button");
+    firstButton.click();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(documentNode.querySelector("button")).toBe(firstButton);
+    const src = audio.src;
+    vi.mocked(audio.pause).mockClear();
+    vi.mocked(audio.load).mockClear();
+    fetch.mockImplementation(() => Promise.resolve(response({ ...meeting, version: "speakers",
+      speaker_transcript: { content: '[00:00:02.412–00:00:03.185] S02: <img src="evil">' },
+    })));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.getElementById("transcript")).toBe(documentNode);
+    expect(documentNode.textContent).toContain("S02");
+    expect(document.querySelector("img")).toBeNull();
+    expect(document.getElementById("transcript-heading").textContent).toBe("帶發言者逐字稿");
+    expect(document.getElementById("transcript-hint").hidden).toBe(true);
+    expect(document.querySelectorAll(".documents > section:not([hidden])")).toHaveLength(1);
+    const downloads = documentNode.parentElement.querySelectorAll(".toolbar a:not([hidden])");
+    expect(Array.from(downloads, (link) => link.getAttribute("href"))).toEqual([
+      "/share/v1/download/transcript", "/share/v1/download/speaker-transcript",
+    ]);
+    expect(document.getElementById("audio")).toBe(audio);
+    expect(audio.src).toBe(src);
+    expect(audio.currentTime).toBe(1);
+    expect(audio.pause).not.toHaveBeenCalled();
+    expect(audio.load).not.toHaveBeenCalled();
+  });
+
+  it("plays each speaker interval to its own end even when the next interval overlaps", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(response({
+      ...snapshot, work_type: "meeting", audio: true,
+      speaker_transcript: { content: [
+        '[00:00:02.412–00:00:03.185] S02: <img src="evil">',
+        "[00:00:02.800–00:00:04.250] S01: 重疊",
+        "[01:02:03.004–01:02:05.006] S03: 最後一句",
+        "[00:00:05.000] S02: 缺少結束時間",
+        "[00:00:06.000–00:00:05.000] S02: 反向區間",
+        "[00:60:00.000–00:60:01.000] S02: 無效時間",
+        "[00:00:05.000–00:00:06.000] 沒有發言者",
+      ].join("\n") },
+    })));
+    const audio = document.getElementById("audio");
+    Object.defineProperty(audio, "readyState", { configurable: true, value: 1 });
+    new Function(script)();
+    await flush();
+    const buttons = document.querySelectorAll("#transcript button");
+    expect(buttons).toHaveLength(3);
+    expect(buttons[0].getAttribute("aria-label")).toBe("播放 00:00:02.412 這一句");
+    expect(document.querySelector("img")).toBeNull();
+    for (const [index, start, end] of [[0, 2.412, 3.185], [1, 2.8, 4.25], [2, 3723.004, 3725.006]]) {
+      buttons[index].click();
+      expect(audio.currentTime).toBeCloseTo(start, 6);
+      vi.mocked(audio.pause).mockClear();
+      audio.currentTime = end - 0.001;
+      audio.dispatchEvent(new Event("timeupdate"));
+      expect(audio.pause).not.toHaveBeenCalled();
+      audio.currentTime = end;
+      audio.dispatchEvent(new Event("timeupdate"));
+      expect(audio.pause).toHaveBeenCalledOnce();
+    }
+    expect(audio.play).toHaveBeenCalledTimes(3);
+  });
+
+  it("recovers from an audio error during recording publication on the next sentence attempt", async () => {
+    const meeting = { ...snapshot, work_type: "meeting", audio: true, version: "v1",
+      transcript: { content: "`00:00:01` 一句" } };
+    const fetch = vi.fn().mockResolvedValue(response(meeting));
+    vi.stubGlobal("fetch", fetch);
+    const audio = document.getElementById("audio");
+    Object.defineProperty(audio, "readyState", { configurable: true, value: 0 });
+    new Function(script)();
+    await flush();
+    document.querySelector("#transcript button").click();
+    const failedSrc = audio.src;
+    Object.defineProperty(audio, "error", { configurable: true, value: { code: 4 } });
+    audio.dispatchEvent(new Event("error"));
+    expect(document.getElementById("audio-status").textContent).toContain("無法播放");
+    fetch.mockResolvedValue(response({ ...meeting, version: "v2" }));
+    await vi.advanceTimersByTimeAsync(2000);
+    document.querySelector("#transcript button").click();
+    expect(audio.src).not.toBe(failedSrc);
+    expect(audio.src).toContain("?v=v2-");
+    Object.defineProperty(audio, "error", { configurable: true, value: null });
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    expect(audio.currentTime).toBe(1);
+    expect(audio.play).toHaveBeenCalledOnce();
+    fetch.mockResolvedValue(response({ ...meeting, audio: false }));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.getElementById("audio-player").hidden).toBe(true);
+    fetch.mockResolvedValue(response(meeting));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(document.getElementById("audio")).toBe(audio);
+    expect(document.getElementById("audio-player").hidden).toBe(false);
+    expect(audio.getAttribute("src")).toBe("/share/v1/audio");
+    document.querySelector("#transcript button").click();
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    expect(audio.play).toHaveBeenCalledTimes(2);
   });
 });

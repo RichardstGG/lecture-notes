@@ -83,7 +83,39 @@ describe("SharePanel", () => {
     expect(screen.getByText(/原逐字稿與帶發言者逐字稿/)).toBeTruthy();
     await waitFor(() => expect(screen.getByRole("button", { name: "開啟分享" }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "開啟分享" }));
+    await waitFor(() => expect(api.openSharing).toHaveBeenCalledWith("meetings/design", "0.0.0.0", 8766, "192.168.1.2", true));
+  });
+
+  it("allows opting out of a meeting's default audio sharing", async () => {
+    vi.mocked(api.openSharing).mockResolvedValue({ ...active, work_type: "meeting", share_audio: false });
+    render(<SharePanel selectedId="meetings/design" workType="meeting" />);
+    const option = screen.getByRole("checkbox", { name: "同時分享錄音（訪客可播放原始音訊）" }) as HTMLInputElement;
+    expect(option.checked).toBe(true);
+    fireEvent.click(option);
+    await waitFor(() => expect(screen.getByRole("button", { name: "開啟分享" }).hasAttribute("disabled")).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "開啟分享" }));
     await waitFor(() => expect(api.openSharing).toHaveBeenCalledWith("meetings/design", "0.0.0.0", 8766, "192.168.1.2", false));
+    expect(await screen.findByText("錄音分享：未開啟")).toBeTruthy();
+    expect(option.checked).toBe(false);
+    expect(option.disabled).toBe(true);
+  });
+
+  it("reapplies audio defaults only when the selected work type changes", async () => {
+    const { rerender } = render(<SharePanel selectedId="first" />);
+    const option = screen.getByRole("checkbox", { name: "同時分享錄音（訪客可播放原始音訊）" }) as HTMLInputElement;
+    expect(option.checked).toBe(false);
+    rerender(<SharePanel selectedId="meetings/design" workType="meeting" />);
+    expect(option.checked).toBe(true);
+    fireEvent.click(option);
+    rerender(<SharePanel selectedId="meetings/other" workType="meeting" />);
+    expect(option.checked).toBe(false);
+    rerender(<SharePanel selectedId="second" />);
+    expect(option.checked).toBe(false);
+    fireEvent.click(option);
+    rerender(<SharePanel selectedId="meetings/design" workType="meeting" />);
+    expect(option.checked).toBe(true);
+    rerender(<SharePanel selectedId="first" />);
+    expect(option.checked).toBe(false);
   });
 
   it("shares audio only after opting in and locks the option while active", async () => {
@@ -102,9 +134,12 @@ describe("SharePanel", () => {
 
   it("displays the server audio setting when resuming an active share", async () => {
     vi.mocked(api.sharing).mockResolvedValue({ ...active, share_audio: false });
-    render(<SharePanel selectedId="first" />);
+    const { rerender } = render(<SharePanel selectedId="first" workType="meeting" />);
     expect(await screen.findByText("錄音分享：未開啟")).toBeTruthy();
     const option = screen.getByRole("checkbox", { name: "同時分享錄音（訪客可播放原始音訊）" }) as HTMLInputElement;
+    expect(option.checked).toBe(false);
+    expect(option.disabled).toBe(true);
+    rerender(<SharePanel selectedId="second" />);
     expect(option.checked).toBe(false);
     expect(option.disabled).toBe(true);
   });
@@ -223,7 +258,7 @@ describe("shared reader sentence playback", () => {
     })));
     await vi.advanceTimersByTimeAsync(2000);
     expect(document.getElementById("audio-player")!.hidden).toBe(false);
-    expect(document.querySelectorAll("#secondary button")).toHaveLength(1);
+    expect(document.querySelectorAll("#transcript button")).toHaveLength(1);
     player().dispatchEvent(new Event("error"));
     expect(document.getElementById("audio-status")!.textContent).toContain("瀏覽器可能不支援");
     vi.mocked(fetch).mockImplementation(() => Promise.resolve(response({ ...snapshot, audio: false })));

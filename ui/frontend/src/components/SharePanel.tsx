@@ -7,7 +7,7 @@ export function SharePanel({ selectedId, workType = "lecture" }: { selectedId?: 
   const [status, setStatus] = useState<SharingStatus>();
   const [host, setHost] = useState("");
   const [allInterfaces, setAllInterfaces] = useState(true);
-  const [shareAudio, setShareAudio] = useState(false);
+  const [shareAudio, setShareAudio] = useState(workType === "meeting");
   const [networkHint, setNetworkHint] = useState("正在偵測預設路由介面…");
   const [port, setPort] = useState("8766");
   const [busy, setBusy] = useState(false);
@@ -17,6 +17,10 @@ export function SharePanel({ selectedId, workType = "lecture" }: { selectedId?: 
   const acting = useRef(false);
   const pollError = useRef(false);
   const sharedType = status?.active ? (status.work_type || workType) : workType;
+
+  useEffect(() => {
+    setShareAudio(workType === "meeting");
+  }, [workType]);
 
   useEffect(() => {
     let disposed = false;

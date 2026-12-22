@@ -210,6 +210,7 @@ class SessionStoreTests(unittest.TestCase):
         self.assertEqual(self.store.audio_for('meetings/one'), source)
         # A recording_*.ogg must never bypass invalid meeting source metadata.
         (session / 'recording_100000.ogg').write_bytes(b'not meeting source')
+        self.assertEqual(self.store.audio_for('meetings/one'), source)
         with patch.object(self.store, '_meeting_source', return_value=None) as validate:
             self.assertIsNone(self.store.audio_for('meetings/one'))
             validate.assert_called()
@@ -221,6 +222,37 @@ class SessionStoreTests(unittest.TestCase):
         external = self.output / 'external.ogg'
         external.write_bytes(b'x' * metadata['size_bytes'])
         source.symlink_to(external)
+        self.assertIsNone(self.store.audio_for('meetings/one'))
+
+    def test_audio_for_live_meeting_requires_one_regular_recording_without_metadata(self):
+        session, metadata = self.make_meeting()
+        source = session / metadata['path']
+        (session / 'source.json').unlink()
+        self.assertIsNone(self.store.audio_for('meetings/one'))
+        recording = session / 'recording_100000.ogg'
+        recording.write_bytes(b'live audio')
+        self.assertEqual(self.store.audio_for('meetings/one'), recording)
+        other = session / 'recording_200000.ogg'
+        other.write_bytes(b'ambiguous audio')
+        self.assertIsNone(self.store.audio_for('meetings/one'))
+        other.unlink()
+        recording.unlink()
+        recording.mkdir()
+        self.assertIsNone(self.store.audio_for('meetings/one'))
+        recording.rmdir()
+        external = self.output / 'external.ogg'
+        external.write_bytes(b'private audio')
+        for target in (external, source):
+            with self.subTest(target=target.name):
+                recording.symlink_to(target)
+                self.assertIsNone(self.store.audio_for('meetings/one'))
+                recording.unlink()
+        recording.write_bytes(b'live audio')
+        # Even a dangling metadata symlink blocks the live-recording fallback.
+        (session / 'source.json').symlink_to(self.output / 'missing.json')
+        self.assertIsNone(self.store.audio_for('meetings/one'))
+        (session / 'source.json').unlink()
+        (session / 'source.json').write_text('{}')
         self.assertIsNone(self.store.audio_for('meetings/one'))
 
     def test_audio_for_rejects_symlinked_session_and_filesystem_errors(self):
