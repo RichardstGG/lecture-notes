@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mirror the Linux-runnable subset of CI; never stricter than CI.
 # There is no Linux CI job (only the self-hosted Windows station), so this runs the project's own checks.
-# --sandbox : used by the Codex worker; steps that need sockets/D-Bus/network are skipped and reported as ENV_LIMITED.
+# --sandbox : used by the worker; steps that need sockets/D-Bus/network are skipped and reported as ENV_LIMITED.
 # (no flag) : full run; Claude runs this on the host in Finalize and trusts only this result.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

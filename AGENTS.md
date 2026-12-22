@@ -1,7 +1,7 @@
 # Project Agent Instructions
 
 These instructions apply to every agent working anywhere in this repository.
-Claude Code follows `CLAUDE.md`, the Codex worker follows the "For the Codex worker" section at the end of this file, and the Antigravity independent reviewer follows `.agents/agents/code-reviewer/agent.md` for role-specific guidance.
+Claude Code follows `CLAUDE.md`, the implementing worker (Antigravity or Codex) follows the "For the worker" section at the end of this file, and the Antigravity independent reviewer follows `.agents/agents/code-reviewer/agent.md` for role-specific guidance.
 
 ## Source of truth and scope
 
@@ -13,8 +13,9 @@ Claude Code follows `CLAUDE.md`, the Codex worker follows the "For the Codex wor
 ## Pull Request workflow
 
 Work is tracked as GitHub issues. Claude Code plans each issue, including a Scope that lists the paths the worker may write.
-Codex implements the issue in its own worktree on an `ai/issue-N` branch based on the default branch, and never commits or pushes.
-Claude Code then verifies on the host, commits, pushes, and opens a draft Pull Request. The step-by-step procedure is `.claude/skills/ai-run/SKILL.md`.
+A worker (Antigravity for ordinary issues, Codex for the ones that need it) implements the issue in its own worktree on an `ai/issue-N` branch based on the default branch, and never commits or pushes.
+Claude Code then verifies on the host, commits, pushes, and opens a draft Pull Request. The step-by-step procedure is the `ai-run` skill of the `rw-ai-workflow` Claude Code plugin (https://github.com/RichardstGG/rw-ai-workflow), which is not part of this repository.
+Its auto-merge stays off here (`RW_AUTO_MERGE=false`): the human maintainer merges every Pull Request.
 
 Use this principle:
 
@@ -27,7 +28,7 @@ Before opening a Pull Request, Claude Code:
 3. Commits only the files the worker reported changing.
 4. Reports the Pull Request URL, commits, behavior changes, verification results, compatibility impact, and known limitations to the user.
 
-The review lifecycle is: draft Pull Request → Antigravity independent review → fixes applied through a fresh Codex run if needed → human maintainer gives final approval or requests changes → human maintainer merges. Antigravity normally reviews without creating an implementation branch.
+The review lifecycle is: draft Pull Request → Antigravity independent review → fixes applied through a fresh worker run if needed → human maintainer gives final approval or requests changes → human maintainer merges. The review runs in a separate session from the implementation, also when Antigravity implemented the issue.
 
 The following restrictions are mandatory:
 
@@ -67,7 +68,7 @@ If subsequent work depends on the Pull Request being merged, stop after reportin
 - The maintainer periodically hands Antigravity the prompt in `docs/changelog-update.md`.
   Antigravity edits only `CHANGELOG.md` on an `antigravity/changelog-*`
   branch and opens a Pull Request; Claude reviews it with the checklist in that file.
-  This is the only implementation work Antigravity performs; it still never approves or merges.
+  Outside this and the issues it is given as the worker, Antigravity only reviews; it never approves or merges.
   The same rule is in `.agents/agents/code-reviewer/agent.md`.
 
 ## Completion and reporting
@@ -77,14 +78,14 @@ If subsequent work depends on the Pull Request being merged, stop after reportin
 - If a check cannot run, state why, what was still verified, and the exact environment or command needed to finish verification.
 - Keep the working tree status and any unrelated pre-existing changes explicit in the final report.
 
-## For the Codex worker
+## For the worker
 - 只修改 issue 的 Scope 列出的路徑（Scope 只限制寫入，讀取不限）。
 - 不要 git commit / push（.git 在 sandbox 中是唯讀的）。
 - 不要安裝套件（沒有網路）。缺依賴就回報 blocked。
 - 需要暫存目錄時：TMPDIR="$PWD/.tmp" <command>
 - 完成後執行 ./scripts/ai/verify.sh --sandbox。被環境擋下的步驟（socket、D-Bus、網路）會印出 ENV_LIMITED，如實回報，不要視為失敗。
 - 無法在 sandbox 驗證的項目（實機、CI）一律放進 QUESTIONS。
-- 最終回覆只用以下格式，不要貼完整 diff：
+- 完成後把報告寫到 worktree 的 `.tmp/rw/report.md`，只用以下格式，不要貼完整 diff：
   STATUS: done | blocked | partial
   SUMMARY: <3 行內>
   FILES: <改了哪些檔>
