@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Mirror the Linux-runnable subset of CI; never stricter than CI.
-# There is no Linux CI job (only the self-hosted Windows station), so this runs the project's own checks.
+# Single entrypoint for Linux verification, run both locally and by .github/workflows/linux-ci.yml.
+# Keeps local checks and Linux CI identical (the self-hosted Windows station runs separately).
 # --sandbox : used by the worker; steps that need sockets/D-Bus/network are skipped and reported as ENV_LIMITED.
 # (no flag) : full run; Claude runs this on the host in Finalize and trusts only this result.
 set -euo pipefail
