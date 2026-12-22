@@ -29,6 +29,18 @@ id 為不含副檔名的可攜單一檔名；拒絕路徑分隔符、絕對路�
 
 `Config.work_type` 正規化缺值／空值為 lecture，保留未知非空字串，非字串為 unknown。`Config.dump()` 在新快照寫入 `[work] type`，不回寫舊檔、不修改記憶體內原始設定、保留 work 下其他欄位。課堂錄音／補摘要入口拒絕 meeting 或未知類型，以免誤用課堂流程；不會因 metadata 自動啟動會議作業。
 
+### Whisper prompt（2026-12-22）
+
+`[whisper] meeting_prompt` 為會議預設提示，預設值是「以下是繁體中文的工作會議內容，多人討論，中英夾雜。」；可在 `local.toml`、會議檔或 `--set whisper.meeting_prompt=...` 覆寫。會議檔或 `--set` 明確指定的 `whisper.prompt` 優先於 `meeting_prompt`，包含空字串及與課堂預設相同的字串。`local.toml` 的 `whisper.prompt` 只影響課堂，不會套用到會議。課堂仍沿用原本的 prompt 合併順序。
+
+`Config.whisper_prompt()` 供即時與會後辨識共用；`whisper.terms` 照舊以「本課術語：…。」接在實際提示後。送往 whisper-server 時仍經 `ascii_whisper_prompt()` 將全形 ASCII 字元轉為半形，設定檔保留原始標點。
+
+舊 `config.used.toml` 若缺少 `meeting_prompt`，使用目前合併設定的會議預設。會議快照的 `whisper.prompt` 若與目前 `config/default.toml` 的課堂預設完全相同，視為沒有指定，改用 `meeting_prompt`；其他提示（含空字串）保留。快照沒有記錄覆寫來源，因此即使當時刻意指定課堂預設，重跑也依此規則使用會議提示。已有 `meeting_prompt` 的快照保留錄音時的值，不受後來 local 設定影響；讀取不回寫原快照。會後辨識 CLI 仍只接受 `--set diarization.*`，不增加 prompt 覆寫入口。
+
+會後辨識的回吐過濾依這次實際提示判斷：兩邊移除 Unicode 標點與空白，找出至少連續四字的共同片段；這些片段覆蓋該段文字至少一半才丟棄，重疊位置只計一次。「本課術語：」之後的清單不參與比對，繁簡及半形冒號也可辨識。安裝 OpenCC 時，先批次轉換比對用副本以處理繁簡差異，與輸出是否啟用 OpenCC 無關；未安裝或轉換失敗時退回原字形比對。比對不改動保留段落的原文與時間戳，輸出繁簡轉換仍由 `system.opencc` 控制。
+
+自動測試涵蓋預設值、設定優先序、舊快照、課堂相容性、回吐變形、覆蓋率邊界、術語及正常語句；引擎測試使用假分群／ASR，繁簡整合測試使用本機 OpenCC。10/29 真實音檔重跑與回吐行數比較仍需人工驗證；本次 Windows **Not tested**。
+
 ## 參數與目錄
 
 - `[diarization] num_speakers=0` 依正式契約表示「尚未指定」，可儲存或查詢。顯式人數需整數 1..30；拒絕 bool、小數、負數及 >30。`Config.diarization_options(require_speakers=True)` 另拒絕 0，供後續執行入口強制驗證，不能直接把查詢預設交給引擎。

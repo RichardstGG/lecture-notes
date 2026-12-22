@@ -254,10 +254,11 @@ def set_local(dotted, value):
 
 # ---------------------------------------------------------------- 設定物件
 class Config:
-    def __init__(self, data, course_file=None, warnings=None):
+    def __init__(self, data, course_file=None, warnings=None, *, meeting_prompt_explicit=False):
         self.data = data
         self.course_file = course_file
         self.warnings = warnings or []
+        self._meeting_prompt_explicit = meeting_prompt_explicit
 
     def __getitem__(self, section):
         return self.data[section]
@@ -405,7 +406,13 @@ class Config:
         return entry["pulse"] if entry else src
 
     def whisper_prompt(self):
-        prompt = self.data["whisper"]["prompt"].strip()
+        prompt = self.data["whisper"]["prompt"]
+        if self.work_type == "meeting" and not self._meeting_prompt_explicit:
+            default = load_toml(DEFAULT_FILE)["whisper"]
+            # Legacy snapshots contain the entire merged lecture configuration.
+            if prompt == default["prompt"]:
+                prompt = self.get("whisper.meeting_prompt", default["meeting_prompt"])
+        prompt = prompt.strip()
         terms = [t for t in self.data["whisper"].get("terms", []) if str(t).strip()]
         if terms:
             prompt += "本課術語：" + "、".join(map(str, terms)) + "。"
@@ -567,6 +574,7 @@ def load_meeting(meeting_id=None, *, sets=(), source=None, config_file=None):
         over = load_toml(LOCAL_FILE)
         warnings += [f"local.toml：未知的設定項目 {k}" for k in _unknown_keys(default, over)]
         data = deep_merge(data, over)
+    prompt_explicit = False
     if config_file is not None and meeting_id is not None:
         raise ConfigError("meeting id 與驗證檔案不可同時指定")
     path = Path(config_file) if config_file is not None else (meeting_path(meeting_id) if meeting_id is not None else None)
@@ -581,6 +589,7 @@ def load_meeting(meeting_id=None, *, sets=(), source=None, config_file=None):
         unknown = _unknown_keys(default, over)
         if unknown:
             raise ConfigError("會議設定含未知鍵：" + ", ".join(unknown))
+        prompt_explicit = isinstance(over.get("whisper"), dict) and "prompt" in over["whisper"]
         data = deep_merge(data, over)
     for expr in sets:
         over = parse_set(expr)
@@ -589,11 +598,17 @@ def load_meeting(meeting_id=None, *, sets=(), source=None, config_file=None):
         unknown = _unknown_keys(default, over)
         if unknown:
             raise ConfigError("會議覆寫含未知鍵：" + ", ".join(unknown))
+        prompt_explicit |= isinstance(over.get("whisper"), dict) and "prompt" in over["whisper"]
         data = deep_merge(data, over)
     # Reject malformed table/scalar shapes before accessing nested settings.
     for section in MEETING_SECTIONS | {"paths", "system"}:
         if not isinstance(data.get(section), dict):
             raise ConfigError(f"{section} 必須是 TOML 表格")
+    if not isinstance(data["whisper"].get("meeting_prompt"), str):
+        raise ConfigError("whisper.meeting_prompt 必須是字串")
+    # local.toml's prompt customizes lectures only; meeting_prompt remains global.
+    if not prompt_explicit:
+        data["whisper"]["prompt"] = data["whisper"]["meeting_prompt"]
     name = data["meeting"].get("name")
     if not isinstance(name, str):
         raise ConfigError("meeting.name 必須是字串")
@@ -604,7 +619,7 @@ def load_meeting(meeting_id=None, *, sets=(), source=None, config_file=None):
     data["summary"] = {**(summary if isinstance(summary, dict) else {}), "enabled": False}
     if source is not None:
         data["audio"]["source"] = source
-    cfg = Config(data, path, warnings)
+    cfg = Config(data, path, warnings, meeting_prompt_explicit=prompt_explicit)
     try:
         errors = cfg.validate()
     except (TypeError, KeyError, AttributeError, ValueError):

@@ -54,6 +54,8 @@ threads = 8
 language = "zh"
 # 帶標點的 prompt 會讓輸出也傾向加標點
 prompt = "以下是繁體中文的大學課堂內容，老師會中英夾雜地講解。"
+# 會議未在會議檔或 --set 指定 whisper.prompt 時使用；local.toml 的 prompt 只影響課堂。
+meeting_prompt = "以下是繁體中文的工作會議內容，多人討論，中英夾雜。"
 # 課程術語：接在 whisper prompt 後面，也提供給總結當錯字參考（whisper prompt 有長度上限，建議 20 個以內）
 terms = []
 

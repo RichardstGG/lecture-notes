@@ -23,6 +23,8 @@ from core.diarize import (DiarizationCancelled, DiarizationError, DiarizationReq
 
 HAVE_FFMPEG = shutil.which("ffmpeg") is not None
 WAV_SECONDS = 30.0
+LECTURE_PROMPT = "以下是繁體中文的大學課堂內容，老師會中英夾雜地講解。"
+MEETING_PROMPT = "以下是繁體中文的工作會議內容，多人討論，中英夾雜。"
 
 
 def make_wav(path, seconds=WAV_SECONDS, sr=16000):
@@ -181,8 +183,39 @@ class TestPure(unittest.TestCase):
     def test_usable_filters_hallucination_and_prompt_echo_but_not_real_text(self):
         self.assertFalse(D._usable("   "))
         self.assertFalse(D._usable("感謝觀看"))
-        self.assertFalse(D._usable("以下是繁體中文的會議內容"))
+        self.assertFalse(D._usable("以下是繁體中文的會議內容", MEETING_PROMPT))
         self.assertTrue(D._usable("我們來討論一下會議內容的部分"))
+
+    def test_prompt_echo_uses_actual_prompt_and_preserves_real_speech(self):
+        for text in ("大學課堂內容，老師。", "他會中英國的大學課堂內容。",
+                     "那是否有個大學課堂內容，老師會中英央學校。"):
+            with self.subTest(text=text):
+                self.assertFalse(D._usable(text, LECTURE_PROMPT))
+        for text in ("今天的工作會議先看進度", "我們來討論一下會議內容的部分",
+                     "以下是我今天要報告的進度", "與會者已經到齊"):
+            for prompt in (LECTURE_PROMPT, MEETING_PROMPT):
+                with self.subTest(text=text, prompt=prompt):
+                    self.assertTrue(D._usable(text, prompt))
+        self.assertTrue(D._usable("大學課堂內容，老師。", ""))
+        self.assertTrue(D._usable("大學課堂內容，老師。", "全新的產品研發討論"))
+        self.assertFalse(D._usable("產品研發討論", "全新的產品研發討論"))
+
+    def test_prompt_echo_counts_unique_covered_positions_at_half_threshold(self):
+        # Overlapping four-character matches cover five positions, not eight.
+        self.assertTrue(D._usable("甲乙丙丁戊己庚辛壬癸子", "甲乙丙丁戊"))
+        self.assertFalse(D._usable("甲乙丙丁戊己庚辛壬癸", "甲乙丙丁戊"))
+        # Disjoint matches count together; fragments shorter than four do not.
+        self.assertFalse(D._usable("甲乙丙丁隔開戊己庚辛", "甲乙丙丁中間戊己庚辛"))
+        self.assertTrue(D._usable("甲乙丙丁戊己", "甲乙丙分隔丁戊己"))
+
+    def test_prompt_echo_ignores_punctuation_spaces_and_terms(self):
+        self.assertFalse(D._usable("產 品，研發：討論！", "產品研發討論"))
+        self.assertFalse(D._usable("ABCD", "ＡＢＣＤ"))
+        for marker in ("本課術語：", "本課術語:", "本课术语：", "本课术语:"):
+            prompt = MEETING_PROMPT + marker + "產品生命週期、向量資料庫。"
+            for text in ("產品生命週期", "這次用向量資料庫", "產品生命週期向量資料庫"):
+                with self.subTest(marker=marker, text=text):
+                    self.assertTrue(D._usable(text, prompt))
 
     def test_every_error_code_the_worker_can_emit_is_a_known_code(self):
         for code in ("input_invalid", "engine_unavailable", "decode_failed",
@@ -486,11 +519,35 @@ class TestArtifacts(Base):
     def test_hallucination_lines_dropped_but_run_succeeds(self):
         texts = [[(0.0, 1.0, "感謝觀看")], [(0.0, 2.0, "這句是真的內容")],
                  [(0.0, 1.0, "以下是繁體中文的會議內容")]]
-        r = self.run_ok(texts=texts)
+        r = self.run_ok(texts=texts, whisper_prompt=MEETING_PROMPT)
         md = (self.session / r.speaker_transcript).read_text(encoding="utf-8")
         self.assertIn("這句是真的內容", md)
         self.assertNotIn("感謝觀看", md)
         self.assertNotIn("以下是繁體中文的會議內容", md)
+
+    def test_filter_compares_normalized_copies_and_preserves_asr_prompt_and_text(self):
+        prompt = "项目进度本课术语:产品生命周期。"
+        texts = [[(0.0, 1.0, "項目進度"), (1.0, 2.0, "现在先看排程"),
+                  (2.0, 3.0, "產品生命週期")]]
+        converted = ["項目進度本課術語:產品生命週期。", "項目進度", "現在先看排程", "產品生命週期"]
+        asr = unittest.mock.Mock(side_effect=fake_asr(texts))
+        with patch.object(D, "opencc_convert", return_value=converted) as convert:
+            r = diarize_session(self.req(whisper_prompt=prompt, opencc=False),
+                                diarizer=fake_diarizer([(0.0, 5.0, 1, 1.0)]), asr=asr)
+        convert.assert_called_once_with([prompt, "項目進度", "现在先看排程", "產品生命週期"])
+        self.assertEqual(asr.call_args.args[2], prompt)
+        segs = json.loads((self.session / r.speakers_json).read_text(encoding="utf-8"))["segments"]
+        self.assertEqual([s['text'] for s in segs], ["现在先看排程", "產品生命週期"])
+
+    def test_prompt_filter_falls_back_to_original_script_without_opencc(self):
+        with patch.object(D, "opencc_available", return_value=False), \
+             patch("core.util.opencc_available", return_value=False):
+            r = self.run_ok(turns=[(0.0, 4.0, 1, 1.0), (5.0, 9.0, 2, 1.0)],
+                            texts=[[(0.0, 1.0, "工作會議內容")],
+                                   [(0.0, 1.0, "今天的工作會議先看進度")]],
+                            whisper_prompt=MEETING_PROMPT)
+        segs = json.loads((self.session / r.speakers_json).read_text(encoding="utf-8"))["segments"]
+        self.assertEqual([s['text'] for s in segs], ["今天的工作會議先看進度"])
 
     def test_request_is_not_mutated(self):
         # 以前用 object.__setattr__ 去改 frozen dataclass；現在必須是 replace
@@ -500,6 +557,18 @@ class TestArtifacts(Base):
 
 
 class TestOpenCC(Base):
+    def test_simplified_echo_is_filtered_even_when_output_conversion_is_off(self):
+        if not D.opencc_available():
+            self.skipTest("opencc 未安裝")
+        raw = "这句是真的内容"
+        texts = [[(0.0, 1.0, "大学课堂内容，老师。"), (1.0, 2.0, raw),
+                  (2.0, 3.0, "产品生命周期")]]
+        r = diarize_session(self.req(whisper_prompt=LECTURE_PROMPT + "本課術語：產品生命週期。"),
+                            diarizer=fake_diarizer([(0.0, 5.0, 1, 1.0)]),
+                            asr=fake_asr(texts_per_call=texts))
+        segs = json.loads((self.session / r.speakers_json).read_text(encoding="utf-8"))["segments"]
+        self.assertEqual([s['text'] for s in segs], [raw, "产品生命周期"])
+
     def test_opencc_does_not_shift_speaker_labels(self):
         # OpenCC 不保長度（内存与网络 5 字 -> 記憶體與網路 6 字）。轉換在分群之後才做，
         # 而且逐段一一對應，所以代號不能跟著跑掉。

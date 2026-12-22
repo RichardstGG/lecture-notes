@@ -29,6 +29,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 import uuid
@@ -57,11 +58,6 @@ _PAUSE_FRAMES = 10      # 切點找最安靜的 10 × 30ms = 300ms
 
 APP_ROOT = Path(__file__).resolve().parent.parent
 WORKER = Path(__file__).with_name("diarize_worker.py")
-
-# whisper 偶爾把 prompt 當內容吐回來，尤其在極短或近無聲的區段。
-# 在一份 87.7 分鐘的真實會議上：648 行裡有 18 行是 prompt 回吐、6 行命中既有幻覺正則。
-_PROMPT_ECHO = re.compile(r"(以下是|與會者|中英夾雜|繁體中文的(會議|大學課堂)內容)")
-
 
 # ---------------------------------------------------------------- 錯誤分類
 class DiarizationError(Exception):
@@ -513,9 +509,23 @@ def _split_pcm(pcm, max_seconds):
     return cuts
 
 
-def _usable(text):
+def _echo_text(text):
+    return "".join(c for c in ascii_whisper_prompt(text) if not c.isspace()
+                   and not unicodedata.category(c).startswith("P"))
+
+
+def _usable(text, prompt=""):
     t = text.strip()
-    return bool(t) and not HALLUCINATIONS.search(t) and not _PROMPT_ECHO.search(t)
+    if not t or HALLUCINATIONS.search(t):
+        return False
+    t = _echo_text(t)
+    # Exclude terms before removing punctuation (including #130's ASCII colon).
+    prompt = _echo_text(re.split(r"本[課课][術术][語语][:：]", prompt, maxsplit=1)[0])
+    covered = set()
+    for i in range(len(t) - 3):
+        if t[i:i + 4] in prompt:
+            covered.update(range(i, i + 4))
+    return bool(t) and (not covered or len(covered) * 2 < len(t))
 
 
 # ---------------------------------------------------------------- 主流程
@@ -590,6 +600,14 @@ def diarize_session(request: DiarizationRequest, progress=None, cancel=None,
                     prog(done + (p1 - a), plan_total, found)
             done += max(b - a, 0.0)
             prog(done, plan_total, found)
+
+        # Compare copies in the same script, even when output conversion is off.
+        # Batch OpenCC once; it falls back to exact-script matching if unavailable.
+        if req.whisper_prompt and segments:
+            comparison = opencc_convert([" ".join(req.whisper_prompt.splitlines()),
+                                         *[" ".join(s["text"].splitlines()) for s in segments]])
+            segments = [s for s, text in zip(segments, comparison[1:])
+                        if _usable(text, comparison[0])]
 
         if req.opencc and opencc_available() and segments:
             # 分群完成之後才做繁簡轉換：OpenCC 不保長度，先轉就會讓任何字元位置
