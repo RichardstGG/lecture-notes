@@ -1,7 +1,6 @@
 """lec doctor：檢查執行環境，回報問題時請附上輸出。"""
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
