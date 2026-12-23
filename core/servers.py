@@ -11,6 +11,7 @@
 """
 import json
 import os
+import re
 import signal
 import subprocess
 import time
@@ -24,6 +25,16 @@ from .util import log, pid_alive, read_json, write_json
 
 class ServerError(Exception):
     pass
+
+
+# llama-server --list-devices 的裝置行長得像「  MTL0: Apple M3 Pro (...)」「Vulkan0: ...」「CUDA0: ...」，
+# 各後端的前綴不同（Metal 是 MTL，不是 Metal），所以用「名稱+數字:」判斷，不列舉前綴。
+_DEVICE_LINE = re.compile(r"^[A-Za-z][A-Za-z_]*\d+:\s")
+
+
+def parse_gpu_devices(text):
+    return [x.strip() for x in text.splitlines()
+            if _DEVICE_LINE.match(x.strip()) and not x.strip().lower().startswith("cpu")]
 
 
 def http_get(url, timeout=3):
@@ -175,8 +186,7 @@ class ManagedServer:
         try:
             out = subprocess.run([str(binary), "--list-devices"], capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=30, env=self._env(binary))
-            devs = [l.strip() for l in (out.stdout + out.stderr).splitlines()
-                    if l.strip().lower().startswith(("vulkan", "cuda", "metal", "rocm"))]
+            devs = parse_gpu_devices(out.stdout + out.stderr)
             if devs:
                 return f"GPU：{devs[0]}"
         except (OSError, subprocess.TimeoutExpired):

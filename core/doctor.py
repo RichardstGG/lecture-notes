@@ -1,7 +1,6 @@
 """lec doctor：檢查執行環境，回報問題時請附上輸出。"""
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
@@ -11,19 +10,9 @@ from . import config as C
 from . import devices
 from . import diarize as D
 from . import platform as P
-from .servers import LlamaServer, WhisperServer, http_get
+from .servers import LlamaServer, WhisperServer, http_get, parse_gpu_devices
 
 OK, WARN, FAIL = "✔", "⚠", "✖"
-
-
-# llama-server --list-devices 的裝置行長得像「  MTL0: Apple M3 Pro (...)」「Vulkan0: ...」「CUDA0: ...」，
-# 各後端的前綴不同（Metal 是 MTL，不是 Metal），所以用「名稱+數字:」判斷，不列舉前綴。
-_DEVICE_LINE = re.compile(r"^[A-Za-z][A-Za-z_]*\d+:\s")
-
-
-def parse_gpu_devices(text):
-    return [x.strip() for x in text.splitlines()
-            if _DEVICE_LINE.match(x.strip()) and not x.strip().lower().startswith("cpu")]
 
 
 def read_lock(path):

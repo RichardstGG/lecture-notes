@@ -266,5 +266,28 @@ class StopTests(unittest.TestCase):
         self.assertTrue(self.srv.own_file.exists())
 
 
+class BackendNoteTests(unittest.TestCase):
+    """log 沒寫後端時，backend_note 改用 --list-devices 判斷。"""
+
+    def _note(self, listing):
+        with tempfile.TemporaryDirectory() as tmp:
+            server = S.LlamaServer.__new__(S.LlamaServer)
+            server.log_path = Path(tmp) / "llama-server.log"
+            server.log_path.write_text("model loaded\n", encoding="utf-8")
+            done = mock.Mock(stdout=listing, stderr="")
+            with mock.patch.object(S.time, "sleep"), \
+                    mock.patch.object(S.subprocess, "run", return_value=done):
+                return server.backend_note(Path(tmp) / "llama-server")
+
+    def test_metal_device_is_listed_as_mtl(self):
+        note = self._note("Available devices:\n  MTL0: Apple M5 Pro (53084 MiB)\n"
+                          "  BLAS: Accelerate (0 MiB, 0 MiB free)\n")
+        self.assertEqual(note, "GPU：MTL0: Apple M5 Pro (53084 MiB)")
+
+    def test_no_gpu_device_still_warns(self):
+        note = self._note("Available devices:\n  BLAS: Accelerate (0 MiB, 0 MiB free)\n")
+        self.assertIn("沒偵測到 GPU", note)
+
+
 if __name__ == "__main__":
     unittest.main()
